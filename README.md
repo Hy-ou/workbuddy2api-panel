@@ -796,6 +796,8 @@ http://127.0.0.1:7863/panel/
 
 出站请求统一携带 `CLI/2.63.2 CodeBuddy/2.63.2` UA（可被 `upstream.user_agent` 覆盖）；聊天请求带账号头（`X-User-Id` 等），**永不携带 `X-Refresh-Token`**（该头只出现在 token 刷新请求）。领奖请求额外带 `x-client-platform: web` 与 workbuddy.cn 的 Origin/Referer。
 
+**模型目录探测的失败语义**：`/v3/config`（桌面端 / IDE / CLI 三路 UA 取并集）是权威路径，企业端点家族（`/v2/enterprises/personal/models` → `/console/...` 兜底）只补缺。global 域该家族已整体失效（2026-11-22 实测：`/v2` 返回 `404 Route Not Found`，`/console` 返回 APISIX/openresty 的 500 HTML 页），因此失败按「补充路不可用」处理：只在刚进入抑制期时记一行无级别提示，body 折叠为单行并剥掉 HTML 标签（`html page "500 Internal Server Error" (gateway=openresty/apisix, 241B)`），随后 30 分钟内不再重打该家族、也不再重复刷日志；`/v3/config` 全失败时会**无视抑制**强制重探，降级覆盖率不变。两路全失败才进 5min 负缓存并留一条总览 WARN。
+
 ## 请求级日志
 
 每个 `/v1/chat/completions` 请求结束时输出一行表格日志（stdout）：

@@ -1337,7 +1337,9 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 		return nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("models api status %d: %s", resp.StatusCode, truncate(string(raw), 120))
+		// body 经 httpErrSnippet 折叠/去标签：网关故障时这里是 HTML 错误页，
+		// 裸截断会把标签铺满日志（与 global 家族同一处理，见 httperr.go）。
+		return nil, fmt.Errorf("models api status %d: %s", resp.StatusCode, httpErrSnippet(raw, 120))
 	}
 	var env struct {
 		Code int `json:"code"`
@@ -1691,7 +1693,8 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 		return nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("v3/config status %d: %s", resp.StatusCode, truncate(string(raw), 120))
+		// 同上：/v3/config 在 WAF/网关前置时也可能回 HTML 错误页。
+		return nil, fmt.Errorf("v3/config status %d: %s", resp.StatusCode, httpErrSnippet(raw, 120))
 	}
 	var env struct {
 		Code int `json:"code"`

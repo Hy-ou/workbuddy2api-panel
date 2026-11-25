@@ -7,10 +7,17 @@
 //
 // 纯动态：不再回落任何静态名单——拉不出目录即意味着该域上游不可用，
 // 假名单只会让客户端选到 11102 的模型（产品决策：无兜底）。
+//
+// 补充路（企业端点家族）的定位：**可有可无**。上游 global 侧该家族会整体失效
+// （2026-11-22 实测：/v2 → 404 Route Not Found，/console → APISIX 500 HTML 页），
+// 而模型目录由 /v3/config 单路完整提供。故其失败只在「刚进入失败抑制期」时打一行
+// 无级别日志、抑制期内静默跳过；只有 /v3/config 全失败时才会无视抑制强制重探
+// （降级路径仍需真实企业目录）。详见 probeGlobalModels / globalEnterpriseRetry。
 package upstream
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -59,6 +66,10 @@ type fetchGlobalModelsCache struct {
 	infos    []ModelInfo // 成功缓存：对象形态的全字段条目（窄表/失败形态为 nil）
 	fetched  time.Time
 	lastFail time.Time
+
+	// 企业端点家族（global 域）的失败抑制：最近一次失败时刻（零值 = 未失败）。
+	// 与 names/fetched 共用本结构体的 Mutex（读写点全在本文件）。
+	entFailAt time.Time
 }
 
 // globalModelsTTL / globalModelsFailCooldown 探测缓存时长：成功 1h，失败 5min 负缓存。
@@ -67,10 +78,27 @@ const (
 	globalModelsFailCooldown = 5 * time.Minute
 )
 
+// globalEnterpriseRetry 企业端点家族（global 域）失败后的抑制时长。
+//
+// 2026-11-22 实测 global 侧该家族整体失效（/v2 → 404 `{"error_msg":"404 Route Not
+// Found"}`，/console → APISIX/openresty 的 500 HTML 页），模型目录完全由
+// /v3/config 提供；若每轮目录刷新（小时级）都重打这两条死路，只会稳定刷 WARN +
+// HTML 错误页原文。故失败即抑制：期间不再发起补充路请求，也不重复打日志。
+//
+// 为什么不是永久关闭：上游随时可能把路由加回来（或换域名/网关），保留周期性
+// 重探才能自愈；且 /v3/config 全失败时会**无视抑制**强制重探，降级覆盖率不变。
+// 30min 与 globalModelsFailCooldown（5min）/TTL（1h）错开，避免与成功缓存的刷新
+// 节奏共振。
+const globalEnterpriseRetry = 30 * time.Minute
+
 // globalModelsProbePaths global 企业模型目录端点候选序列（按 realm 切 base，路径"家族"）：
-// /v2 家族优先（实测 /v2/enterprises/personal/models 200 含完整模型表），
-// /console 作 fallback（同域旧路径，或 500）。v3-config-merge 后该家族降为企业补充路
-// （/v3/config 为主路，与家族并发探测；gpt-5.3-codex 等家族独有模型经此进并集）。
+// /v2 家族优先（2026-10 实测 /v2/enterprises/personal/models 200 含完整模型表），
+// /console 作 fallback（同域旧路径）。v3-config-merge 后该家族降为企业补充路
+// （/v3/config 为主路，与家族并发探测；历史上 gpt-5.3-codex 等家族独有模型经此进并集）。
+//
+// 2026-11-22 现状：global 侧该家族整体失效（/v2 → 404 Route Not Found，
+// /console → APISIX 500 HTML 页），故补上失败抑制（globalEnterpriseRetry）；
+// 路径顺序保持不变——上游若恢复 /v2 仍应优先取它，恢复 /console 也能命中 fallback。
 var globalModelsProbePaths = []string{
 	"/v2/enterprises/personal/models",
 	"/console/enterprises/personal/models",
@@ -159,6 +187,58 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
 	return merged, infos
 }
 
+// enterpriseProbeBlocked 报告企业端点家族是否处于失败抑制期。
+func (c *Client) enterpriseProbeBlocked() bool {
+	c.globalModels.Lock()
+	defer c.globalModels.Unlock()
+	return c.enterpriseProbeBlockedLocked()
+}
+
+// enterpriseProbeBlockedLocked enterpriseProbeBlocked 的无锁实现（调用方须持
+// globalModels.Mutex）。
+func (c *Client) enterpriseProbeBlockedLocked() bool {
+	return !c.globalModels.entFailAt.IsZero() &&
+		time.Since(c.globalModels.entFailAt) < globalEnterpriseRetry
+}
+
+// noteEnterpriseProbe 记录一次企业端点家族探测结果：成功清抑制并返回 false；
+// 失败进入抑制期，返回「本次是否刚由可用转为抑制」——调用方据此只在状态变化
+// 的那一次打一行日志，抑制期内不再重复刷（err 为 nil 表示成功）。
+func (c *Client) noteEnterpriseProbe(err error) (newlyBlocked bool) {
+	c.globalModels.Lock()
+	defer c.globalModels.Unlock()
+	if err == nil {
+		c.globalModels.entFailAt = time.Time{}
+		return false
+	}
+	newlyBlocked = !c.enterpriseProbeBlockedLocked()
+	c.globalModels.entFailAt = time.Now()
+	return newlyBlocked
+}
+
+// probeEnterpriseModels 探测企业端点家族：/v2 首选 → /console 兜底（既有探活序），
+// 返回首个成功路的目录。全失败返回最后一条错误（错误消息带端点路径，便于区分
+// 「404 路由已删」与「5xx 网关故障」）。
+func (c *Client) probeEnterpriseModels(a *auth.Auth) ([]string, []ModelInfo, error) {
+	var lastErr error
+	for _, path := range globalModelsProbePaths {
+		names, infos, perr := c.globalModelsOnce(a, path)
+		if perr != nil {
+			lastErr = perr
+			continue
+		}
+		return names, infos, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no enterprise endpoint configured")
+	}
+	return nil, nil, lastErr
+}
+
+// errEnterpriseSuppressed 企业端点家族处于失败抑制期时的内部标记：它不是上游
+// 错误，任何日志/降级分支都不应把它当故障打出来（见 noteEnterpriseProbe）。
+var errEnterpriseSuppressed = errors.New("enterprise endpoint family in failure cooldown")
+
 // probeGlobalModels 发起一次 global 模型目录探测（v3-config-merge + desktop-ua）：
 // /v3/config（三路 UA：桌面端主路 + IDE + CLI）与企业端点家族（/v2 → /console 兜底，
 // 补缺）**并发**探测后并集合并。返回模型名列表（已合并、未再去重——去重在
@@ -175,6 +255,11 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
 // 合并口径：桌面端条目字段权威，IDE/CLI 只补桌面端缺失的模型 id；去重 key =
 // 模型 id，输出顺序稳定。全部 v3 路失败且企业端点也失败才返回错误；单路失败
 // 降级为其余路结果 + warn 日志，互不拖累。
+//
+// 补充路（企业端点家族）失败不算故障：主路成功时只记一次「不可用，已忽略」并
+// 抑制 globalEnterpriseRetry，期间不重复请求、不重复打日志；主路全失败时才强制
+// 重探企业端点。这样上游把该家族整条路由删掉（404/网关 500 HTML）也不会污染日志
+// 或拖慢每次目录刷新。
 func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelInfo, efforts map[string][]string, defaults map[string]string, err error) {
 	// probeV3 单次 /v3/config 探测（UA 参数化）。该端点对不同 UA 下发**不同模型集合**：
 	// 桌面端 / IDE / CLI 三路各有独有模型（见 probeGlobalModels 注释），故并发三路取并集。
@@ -188,15 +273,19 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 				return
 			}
 			ids := make([]string, 0, len(byID))
-			outInfos := make([]ModelInfo, 0, len(byID))
-			for _, mi := range byID {
+			for id, mi := range byID {
 				if nonChatModel(mi.ID, mi.MaxTokens, mi.Tags) {
 					continue
 				}
-				ids = append(ids, mi.ID)
-				outInfos = append(outInfos, mi)
+				ids = append(ids, id)
 			}
 			sort.Strings(ids) // map 迭代序随机，排序保输出稳定
+			// infos 必须与 names 同序：下游 extractEfforts 以 infos 顺序产出名单，
+			// 直接按 map 迭代序 append 会让 /v1/models 的模型顺序每次刷新都变。
+			outInfos := make([]ModelInfo, 0, len(ids))
+			for _, id := range ids {
+				outInfos = append(outInfos, byID[id])
+			}
 			ch <- probeResult{names: ids, infos: outInfos}
 		}()
 		return ch
@@ -206,25 +295,20 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 	v3DesktopCh := probeV3(c.defaultWorkBuddyUAFor(a))
 	v3IDECh := probeV3(codeBuddyIDEUA)
 	v3CLICh := probeV3(codeBuddyCLIUA)
-	enterpriseCh := make(chan probeResult, 1)
-	go func() {
-		// 企业端点家族：/v2 首选 → /console 兜底（既有探活序，零回归）。
-		var lastErr error
-		for _, path := range globalModelsProbePaths {
-			names, infos, perr := c.globalModelsOnce(a, path)
-			if perr != nil {
-				lastErr = perr
-				continue
-			}
-			enterpriseCh <- probeResult{names: names, infos: infos}
-			return
-		}
-		enterpriseCh <- probeResult{err: lastErr}
-	}()
+	// 企业端点家族：失败抑制期内不再并发打（见 globalEnterpriseRetry）。
+	// 抑制只影响「补充路」——主路全失败时会强制重探一次，降级覆盖率不变。
+	blocked := c.enterpriseProbeBlocked()
+	var enterpriseCh chan probeResult
+	if !blocked {
+		enterpriseCh = make(chan probeResult, 1)
+		go func() {
+			names, infos, perr := c.probeEnterpriseModels(a)
+			enterpriseCh <- probeResult{names: names, infos: infos, err: perr}
+		}()
+	}
 	v3Desktop := <-v3DesktopCh
 	v3IDE := <-v3IDECh
 	v3CLI := <-v3CLICh
-	enterprise := <-enterpriseCh
 	// v3 三路自合并：桌面端路字段权威（主路），IDE/CLI 只补主路缺失的模型 id
 	// （只补 id，字段仍取自各自条目——主路没有该 id 时才轮到它们）。
 	// 逐路容错：全失败才带 err 进入下游降级判断，部分失败 warn 后继续。
@@ -237,8 +321,27 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 		{"CLI-UA", v3CLI},
 	})
 
+	// 补充路结果：并发路正常时直接收；抑制期内主路正常则视为不可用（静默）；
+	// 抑制期内主路全失败则强制重探（降级不能因抑制而空转）。
+	var enterprise probeResult
+	var newlyBlocked bool
+	switch {
+	case enterpriseCh != nil:
+		enterprise = <-enterpriseCh
+		newlyBlocked = c.noteEnterpriseProbe(enterprise.err)
+	case v3.err != nil:
+		entNames, entInfos, perr := c.probeEnterpriseModels(a)
+		enterprise = probeResult{names: entNames, infos: entInfos, err: perr}
+		newlyBlocked = c.noteEnterpriseProbe(perr)
+	default:
+		enterprise = probeResult{err: errEnterpriseSuppressed}
+	}
+
 	if v3.err != nil && enterprise.err != nil {
-		// 两路全失败 → 负缓存语义（等价原家族端点全非 2xx）。
+		// 两路全失败 → 负缓存语义（等价原家族端点全非 2xx）。总失败必须留一条
+		// WARN：fetchGlobalModelsOnce 只记负缓存不返回错误，否则这次故障只存在于
+		// mergeV3Routes 的分路 WARN 里，缺一条总览。
+		log.Printf("WARN: [upstream] global models: all probes failed (v3/config + enterprise family): %v", enterprise.err)
 		return nil, nil, nil, nil, v3.err
 	}
 	if v3.err != nil {
@@ -248,7 +351,13 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 		return names, infos, efforts, defaults, nil
 	}
 	if enterprise.err != nil {
-		log.Printf("WARN: [upstream] global models: enterprise endpoint failed (v3/config only): %v", enterprise.err)
+		// 补充路故障但主路正常：目录完整，不是错误。只在「刚进入抑制期」时留一行
+		// 无级别日志（含抑制时长），抑制期内的后续轮次完全静默——线上原先是每轮
+		// 都打 WARN + 120B HTML 标签原文，纯噪声。
+		if newlyBlocked {
+			log.Printf("[upstream] global models: enterprise supplement unavailable (ignored, v3/config authoritative; suppress %s): %v",
+				globalEnterpriseRetry, enterprise.err)
+		}
 		names, infos, efforts, defaults = extractEfforts(v3.infos)
 		return names, infos, efforts, defaults, nil
 	}
@@ -434,7 +543,11 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
 		return nil, nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("global models status %d: %s", resp.StatusCode, truncate(string(raw), 120))
+		// 带上端点路径：global 家族的两条候选失败语义完全不同（/v2 常是 404 路由
+		// 已删，/console 是网关 5xx HTML），不带路径时排障分不清是哪条。
+		// body 经 httpErrSnippet 折叠/去标签，避免 HTML 错误页刷多行日志。
+		return nil, nil, fmt.Errorf("global models %s status %d: %s",
+			path, resp.StatusCode, httpErrSnippet(raw, 120))
 	}
 	names, infos, _, _, err := parseGlobalModelNames(raw)
 	return names, infos, err
