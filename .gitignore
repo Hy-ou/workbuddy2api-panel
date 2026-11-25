@@ -45,3 +45,12 @@ docs/
 *.zip
 server.exe
 .DS_Store
+
+# Android 本地产物 / 分发包
+dist/
+android/*.log
+
+
+# 临时构建/调研目录
+.tmp-*/
+
