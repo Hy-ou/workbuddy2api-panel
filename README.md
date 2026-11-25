@@ -578,6 +578,8 @@ WARN: [server] stream ...: saw M native tool call block(s) but repaired none (to
 | 保活 | `schedule.keepalive_enabled` | `keepalive_hours` `[22]` 整点 | 全账号刷新 token；session 失效**连续 3 次**才自动禁用 |
 | 夜猫子 | `schedule.blackcat_enabled` | `blackcat_hours` `[23]` 整点 | **先查任务进度再决定**：`black_cat` 未达标才在 23:00–08:00 计数窗口内补足 glm-5.2 短对话（每天 1 次累计 3 天，漏跑次日窗口自动补） |
 
+签到还有一条**启动补跑**：进程每次起来（开机自启 / 手动重启 / 睡眠后重跑）在 5s 网络宽限后额外跑一遍全量签到，错过 `checkin_hours` 时点才启动的当天不再漏领。重复签到由上游按幂等处理（日志打「今天已签到」，不会重复领奖）；`schedule.checkin_enabled=false` 时这条补跑同样不触发。
+
 #### 禁用账号与保号任务（`schedule.include_disabled_in_tasks`）
 
 缺省 `false`：禁用账号被上述**签到 / 活跃上报 / 保活 / 余额刷新**四任务跳过，与选号过滤一致。

@@ -366,6 +366,13 @@ func main() {
 	// 异步执行：不阻塞监听启动；失败仅记日志（下一轮懒触发或本轮重试仍可补上）。
 	go warmModelRates(ctx, up, p)
 
+	// 每次启动补跑一次全量签到：错过签到时点之后才起来的进程（睡眠、断电、手动重启）
+	// 不再漏掉当日签到。重复签到由上游按幂等处理（RunCheckinNow 内部记「今天已签到」），
+	// 不会重复领奖。schedule.checkin_enabled=false 时不触发——沿用既有「关签到」语义。
+	if cfg.Schedule.CheckinEnabled {
+		go startupCheckin(ctx, sch)
+	}
+
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           h,
@@ -434,6 +441,25 @@ func warmModelRates(ctx context.Context, up *upstream.Client, p *pool.Pool) {
 			}
 		}
 	}
+}
+
+// startupCheckinDelay 启动补签到派发前的网络宽限：开机自启常在网络栈/DNS 就绪之前，
+// 立即派发等于把当日唯一一次补跑打在注定失败的窗口里（与 scheduler 迟到补跑宽限同因，
+// issue #152）。测试可置 0。
+var startupCheckinDelay = 5 * time.Second
+
+// startupCheckin 进程启动后补跑一次全量签到（签到 + 余额刷新 + 解冻）。
+// 等满宽限期间收到退出信号则放弃本次（下一次启动照旧补跑）。
+func startupCheckin(ctx context.Context, sch *scheduler.Scheduler) {
+	t := time.NewTimer(startupCheckinDelay)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-t.C:
+	}
+	log.Printf("startup: 触发全量签到（进程启动一次性）")
+	sch.RunCheckinNow()
 }
 
 // panelListenPath 从 listen 地址提取 ":port" 形式，用于启动日志拼面板 URL
