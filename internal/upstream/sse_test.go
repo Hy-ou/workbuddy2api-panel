@@ -1,16 +1,18 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 package upstream
 
 import (
 	"encoding/json"
-	"errors"
-	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
 )
 
 func TestPrepareBodyForcesStream(t *testing.T) {
@@ -878,18 +880,12 @@ func TestUserResourceDetailedWithExpirySnapshot(t *testing.T) {
 	now := time.Now().In(softRateResetLoc)
 	soon := now.Add(24 * time.Hour).Truncate(time.Second)
 	later := now.Add(10 * 24 * time.Hour).Truncate(time.Second)
-	payload := `{"code":0,"data":{"Response":{"Data":{"Accounts":[` +
-		`{"PackageName":"soon-a","CycleCapacitySize":10,"CycleCapacityRemain":10,"CycleCapacityUsed":0,"CycleEndTime":"` + soon.Format(packageEndLayout) + `"},` +
-		`{"PackageName":"soon-b","CycleCapacitySize":15,"CycleCapacityRemain":15,"CycleCapacityUsed":0,"CycleEndTime":"` + soon.Format(packageEndLayout) + `"},` +
-		`{"PackageName":"later","CycleCapacitySize":20,"CycleCapacityRemain":20,"CycleCapacityUsed":0,"CycleEndTime":"` + later.Format(packageEndLayout) + `"},` +
-		`{"PackageName":"unknown","CycleCapacitySize":5,"CycleCapacityRemain":5,"CycleCapacityUsed":0}` +
-		`]}}}}`
-	c := testClient(func(r *http.Request) (*http.Response, error) {
-		if !strings.HasSuffix(r.URL.Path, "/v2/billing/meter/get-user-resource") {
-			return nil, errors.New("wrong path: " + r.URL.Path)
-		}
-		return jsonResp(200, payload), nil
-	})
+	c := testClient(resourceRT(
+		cyclePkg("soon-a", 10, 10, `"CycleEndTime":"`+soon.Format(packageEndLayout)+`"`),
+		cyclePkg("soon-b", 15, 15, `"CycleEndTime":"`+soon.Format(packageEndLayout)+`"`),
+		cyclePkg("later", 20, 20, `"CycleEndTime":"`+later.Format(packageEndLayout)+`"`),
+		cyclePkg("unknown", 5, 5, ""),
+	))
 
 	remain, total, expiring, earliestAt, earliestRemaining, err := c.UserResourceDetailedWithExpiry(
 		&auth.Auth{AccessToken: "at", UID: "u1"}, 48*time.Hour,
@@ -904,18 +900,33 @@ func TestUserResourceDetailedWithExpirySnapshot(t *testing.T) {
 		t.Fatalf("earliest=%v/%d want %v/25", earliestAt, earliestRemaining, soon)
 	}
 }
+
+// 同一天（北京时间）不同时刻到期的包合成一批；活动包按 DeductionEndTime，不看 CycleEndTime。
+func TestUserResourceDetailedWithExpirySameDay(t *testing.T) {
+	day := time.Now().In(softRateResetLoc).AddDate(0, 0, 3)
+	morning := time.Date(day.Year(), day.Month(), day.Day(), 9, 0, 0, 0, softRateResetLoc)
+	night := time.Date(day.Year(), day.Month(), day.Day(), 23, 30, 0, 0, softRateResetLoc)
+	c := testClient(resourceRT(
+		// 活动包的 CycleEndTime 是明天，但它按 DeductionEndTime 算，在第 3 天晚上
+		cyclePkg("activity", 30, 30, `"PackageCode":"TCACA_code_007_nzdH5h4Nl0","DeductionEndTime":`+
+			strconv.FormatInt(night.UnixMilli(), 10)+`,"CycleEndTime":"`+day.AddDate(0, 0, -2).Format(packageEndLayout)+`"`),
+		cyclePkg("trial", 40, 40, `"PackageCode":"TCACA_code_039_KRcQj7wUat","CycleEndTime":"`+morning.Format(packageEndLayout)+`"`),
+		cyclePkg("later", 20, 20, `"CycleEndTime":"`+day.AddDate(0, 0, 5).Format(packageEndLayout)+`"`),
+	))
+	_, _, _, earliestAt, earliestRemaining, err := c.UserResourceDetailedWithExpiry(&auth.Auth{AccessToken: "at", UID: "u1"}, 0)
+	if err != nil {
+		t.Fatalf("resource: %v", err)
+	}
+	if earliestRemaining != 70 || !earliestAt.Equal(morning) {
+		t.Fatalf("earliest=%v/%d want %v/70", earliestAt, earliestRemaining, morning)
+	}
+}
 func TestCreditPackagesExpiryTimestamp(t *testing.T) {
 	end := time.Now().In(softRateResetLoc).Add(7 * 24 * time.Hour).Truncate(time.Second)
-	c := testClient(func(r *http.Request) (*http.Response, error) {
-		if !strings.HasSuffix(r.URL.Path, "/v2/billing/meter/get-user-resource") {
-			return nil, errors.New("wrong path: " + r.URL.Path)
-		}
-		return jsonResp(200, `{"code":0,"data":{"Response":{"Data":{"Accounts":[`+
-			`{"PackageName":"gift","CycleCapacitySize":100,"CycleCapacityRemain":80,"CycleCapacityUsed":20,"CycleEndTime":"`+
-			end.Format(packageEndLayout)+`"},`+
-			`{"PackageName":"unknown","CycleCapacitySize":10,"CycleCapacityRemain":10,"CycleCapacityUsed":0}`+
-			`]}}}}`), nil
-	})
+	c := testClient(resourceRT(
+		cyclePkg("gift", 100, 80, `"CycleEndTime":"`+end.Format(packageEndLayout)+`"`),
+		cyclePkg("unknown", 10, 10, ""),
+	))
 	packs, remain, size, err := c.CreditPackages(&auth.Auth{AccessToken: "at", UID: "u1"})
 	if err != nil {
 		t.Fatalf("packages: %v", err)
@@ -931,70 +942,6 @@ func TestCreditPackagesExpiryTimestamp(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("gift pack missing Unix-ms expiry: %+v", packs)
-	}
-}
-
-// TestUserResourceSnapshotDeductionEndTime 钉住快照与「检查」同口径：
-//  1. 体验版包必须用 DeductionEndTime（真失效时刻），不能把 CycleEndTime（周期
-//     重置日）当成到期日——线上表现就是 10-31 错报、实际 2035 年才失效；
-//  2. 同一天多个包要合并成一个自然日批次，earliestRemaining 是该日合计；
-//  3. CreditPackages（检查）与 UserResourceSnapshot（首页快照）对同一个包给出
-//     同一个失效时刻。
-func TestUserResourceSnapshotDeductionEndTime(t *testing.T) {
-	now := time.Now().In(softRateResetLoc)
-	today := now
-	day2 := time.Date(today.Year(), today.Month(), today.Day()+2, 9, 0, 0, 0, softRateResetLoc)
-	day2Later := day2.Add(3 * time.Hour) // 同一天 12:00
-	cycleOnly := day2.Add(14 * 24 * time.Hour)
-	far := time.Date(today.Year()+9, today.Month(), today.Day(), 9, 0, 0, 0, softRateResetLoc)
-	payload := `{"code":0,"data":{"Response":{"Data":{"Accounts":[` +
-		`{"PackageName":"gift-a","CycleCapacitySize":100,"CycleCapacityRemain":100,"CycleEndTime":"` + day2.Format(packageEndLayout) + `"},` +
-		`{"PackageName":"gift-b","CycleCapacitySize":50,"CycleCapacityRemain":50,"CycleEndTime":"` + day2Later.Format(packageEndLayout) + `"},` +
-		`{"PackageName":"experience","CycleCapacitySize":500,"CycleCapacityRemain":488,"CycleEndTime":"` +
-		cycleOnly.Format(packageEndLayout) + `","DeductionEndTime":` + strconv.FormatInt(far.UnixMilli(), 10) + `}` +
-		`]}}}}`
-	c := testClient(func(r *http.Request) (*http.Response, error) {
-		if !strings.HasSuffix(r.URL.Path, "/v2/billing/meter/get-user-resource") {
-			return nil, errors.New("wrong path: " + r.URL.Path)
-		}
-		return jsonResp(200, payload), nil
-	})
-
-	remain, total, expiring, earliestAt, earliestRemaining, buckets, err := c.UserResourceSnapshot(
-		&auth.Auth{AccessToken: "at", UID: "u1"}, 72*time.Hour,
-	)
-	if err != nil {
-		t.Fatalf("snapshot: %v", err)
-	}
-	if remain != 638 || total != 650 {
-		t.Fatalf("remain/total=%d/%d want 638/650", remain, total)
-	}
-	// 体验版不在 72h 窗口内；只有 day2 的两个包计入。
-	if expiring != 150 {
-		t.Fatalf("expiring=%d want 150", expiring)
-	}
-	if !earliestAt.Equal(day2) || earliestRemaining != 150 {
-		t.Fatalf("earliest=%v/%d want %v/150（同日两包应合计）", earliestAt, earliestRemaining, day2)
-	}
-	if len(buckets) != 2 {
-		t.Fatalf("buckets=%+v want 2 个自然日", buckets)
-	}
-	day := day2.In(softRateResetLoc).Format("2006-01-02")
-	if buckets[0].Date != day || buckets[0].Remain != 150 || !buckets[0].ExpireAt.Equal(day2) {
-		t.Fatalf("bucket[0]=%+v want date=%s remain=150 expire=%v", buckets[0], day, day2)
-	}
-	if buckets[1].Remain != 488 || !buckets[1].ExpireAt.Equal(far) {
-		t.Fatalf("experience bucket=%+v want remain=488 expire=%v（不是 CycleEndTime %v）", buckets[1], far, cycleOnly)
-	}
-
-	packs, _, _, err := c.CreditPackages(&auth.Auth{AccessToken: "at", UID: "u1"})
-	if err != nil {
-		t.Fatalf("packages: %v", err)
-	}
-	for _, p := range packs {
-		if p.Name == "experience" && p.ExpiresAt != far.UnixMilli() {
-			t.Fatalf("CreditPackages experience expires_at=%d want %d（两条路径必须同口径）", p.ExpiresAt, far.UnixMilli())
-		}
 	}
 }
 
@@ -1250,5 +1197,47 @@ func TestStreamWithoutMarkupRepairIsUnchanged(t *testing.T) {
 	}
 	if base.Body.String() != disabled.Body.String() {
 		t.Fatalf("未声明 tools 时输出被改动\nbase=%s\ngot =%s", base.Body.String(), disabled.Body.String())
+	}
+}
+
+// TestStreamMarkupRepairOrphanOnlyFailsStream 整条流除空白外只有孤立闭合标记且无 tool_calls：
+// 剥离标记、扣住 stop 收尾并在流尾改发 error 帧 + 返回 IsOrphanMarkupError（issue #16）。
+func TestStreamMarkupRepairOrphanOnlyFailsStream(t *testing.T) {
+	chunks := []string{"\n" + markupInvokeClose[:10], markupInvokeClose[10:] + "\n" + markupClose}
+	raw := upstreamSSEWithContent(chunks, "stop")
+
+	repair := NewMarkupRepair(testTools, true)
+	rec := httptest.NewRecorder()
+	err := StreamHint(rec, strings.NewReader(raw), nil, WithMarkupRepair(repair))
+	if !IsOrphanMarkupError(err) {
+		t.Fatalf("err = %v, want IsOrphanMarkupError", err)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, markupPipe) {
+		t.Fatalf("流中仍残留 DSML 标记: %s", body)
+	}
+	if strings.Contains(body, `"finish_reason":"stop"`) {
+		t.Fatalf("残缺流不得提前发出 finish_reason=stop: %s", body)
+	}
+	if !strings.Contains(body, `"code":"upstream_parse"`) || !strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("应写出 upstream_parse 错误帧与 [DONE]: %s", body)
+	}
+}
+
+// TestStreamMarkupRepairOrphanWithProseCompletes 含可见正文时仅剥离孤立闭合标记，正常 stop 收尾。
+func TestStreamMarkupRepairOrphanWithProseCompletes(t *testing.T) {
+	raw := upstreamSSEWithContent([]string{"已完成检查。\n" + markupInvokeClose + "\n" + markupClose}, "stop")
+
+	repair := NewMarkupRepair(testTools, true)
+	rec := httptest.NewRecorder()
+	if err := StreamHint(rec, strings.NewReader(raw), nil, WithMarkupRepair(repair)); err != nil {
+		t.Fatalf("含可见正文时不应报错: %v", err)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, markupPipe) {
+		t.Fatalf("流中仍残留 DSML 标记: %s", body)
+	}
+	if !strings.Contains(body, `"finish_reason":"stop"`) {
+		t.Fatalf("应正常保留 finish_reason=stop: %s", body)
 	}
 }

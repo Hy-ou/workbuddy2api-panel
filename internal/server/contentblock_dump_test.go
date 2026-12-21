@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
 )
 
 // contentBlockBody 上游 11-128 内容拦截的典型信封（含 requestId，供落盘体取对账 id）。

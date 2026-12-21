@@ -1,56 +1,46 @@
 name: docker-ghcr
 
-# 多架构镜像（amd64/arm64）自动构建并发布到 ghcr.io：
-#   - push 到 main / 打 v* tag / 手动触发 → 构建并推送
-#   - PR 触碰构建相关文件 → 仅构建验证，不推送
-# tag 说明：main 推 latest + main + sha-xxxxxx；v1.2.3 推 1.2.3 / 1.2 / 1
+# 镜像（linux/amd64、linux/arm64 双架构）构建并发布到 ghcr.io。不单独触发，由 go-binaries 在 gofmt / go vet /
+# golangci-lint / go test 都通过后调用，检查没过的提交不出镜像；触发条件与并发组都跟随 go-binaries：
+#   - push 到 main → 按渠道构建发布
+#   - PR / 手动运行 → 仅构建验证
+# 正式版在默认分支更新 latest、main 和 sha 标签，升版本时再打完整版本、主次版本和主版本标签。
+# 预发布只推完整的候选版标签。
+# 双架构构建：前端与 Go 编译都在构建机原生平台（$BUILDPLATFORM）交叉编译，仅 Alpine 运行层借助轻量 QEMU（arm64）。
+# 这里不设并发组：被调用的工作流里 github.workflow 是调用方的名字，和调用方同组会互相卡住。
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-    paths:
-      - "Dockerfile"
-      - ".dockerignore"
-      - "go.mod"
-      - "go.sum"
-      - "cmd/**"
-      - "internal/**"
-      - "scripts/**"
-      - "*.sh"
-      - "config.example.json"
-      - ".github/workflows/docker-ghcr.yml"
-  workflow_dispatch:
-
-# 并发组：PR 取消过时构建；main/tag 按引用串行——发版时 main+tag 同推不再双跑
-# 同一份代码的多架构构建（QEMU arm64 一次不便宜）。
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
 
 env:
   REGISTRY: ghcr.io
-  # github.repository 自动小写化，得到 ghcr.io/linguo2625469/workbuddy2api-panel
+  # github.repository 自动小写化，得到 ghcr.io/yreidev/workbuddy2api-panel
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 核对版本标签与发布渠道
+        id: policy
+        run: bash .github/scripts/release-policy.sh "${{ inputs.version }}"
 
-      - name: Set up QEMU（arm64 交叉模拟）
+      - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Login to GHCR
-        if: github.event_name != 'pull_request'
+        if: steps.policy.outputs.rolling == 'true' || steps.policy.outputs.versioned == 'true'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -62,19 +52,21 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,format=short
+            type=raw,value=latest,enable=${{ steps.policy.outputs.rolling == 'true' }}
+            type=raw,value=main,enable=${{ steps.policy.outputs.rolling == 'true' }}
+            type=semver,pattern={{version}},value=${{ inputs.version }},enable=${{ steps.policy.outputs.versioned == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version }},enable=${{ steps.policy.outputs.versioned == 'true' && steps.policy.outputs.rolling == 'true' }}
+            type=semver,pattern={{major}},value=${{ inputs.version }},enable=${{ steps.policy.outputs.versioned == 'true' && steps.policy.outputs.rolling == 'true' }}
+            type=sha,format=short,enable=${{ steps.policy.outputs.rolling == 'true' || (steps.policy.outputs.versioned != 'true' && github.event_name != 'push') }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ steps.policy.outputs.rolling == 'true' || steps.policy.outputs.versioned == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

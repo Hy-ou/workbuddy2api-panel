@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 // Package scheduler 定时任务：签到 / 活跃上报 / 猫猫旅行 / token keepalive 四类独立排程。
 // 签到成功后重新查余额，余额 > 0 的冷却账号自动解冻。
 package scheduler
@@ -5,17 +9,27 @@ package scheduler
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/logfmt"
+	"github.com/yreidev/workbuddy2api-panel/internal/pool"
+	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
 )
+
+// TaskPacing 后台任务节流与随机抖动配置：
+// Configured=true 时严格按字段生效（允许显式设为 0 关闭）；Configured=false（零值/单测）回落内置包级默认变量且不附加随机抖动。
+type TaskPacing struct {
+	Configured    bool          // true = 启用配置值；false = 回落包级默认
+	SlotJitter    time.Duration // 整点/周期任务启动随机延迟上限（0 = 准点）
+	KindStagger   time.Duration // 同槽位多类任务错峰基础间隔（0 = 不错峰）
+	AccountDelay  time.Duration // 后台任务账号间基础间隔（0 = 不额外等待）
+	AccountJitter time.Duration // 后台任务账号间随机附加间隔上限（0 = 固定间隔）
+}
 
 // Config 调度器依赖。
 //
@@ -51,6 +65,13 @@ type Config struct {
 	// GrowthDisabled 显式关闭成长任务自动排程（schedule.growth_enabled=false）。
 	GrowthDisabled bool
 
+	// KeepaliveRenewBefore 定时保活提前续期窗口：定时保活仅刷新距过期不足该时长（或无到期时间）的账号，
+	// 避免对 30 天有效期 token 每天无条件轮换；<=0 表示每次定时保活都全量刷新。面板手动「全部保活」始终全量刷新。
+	KeepaliveRenewBefore time.Duration
+
+	// TaskPacing 后台任务节流与随机抖动配置（支持运行期 SetTaskPacing 热更新）。
+	TaskPacing TaskPacing
+
 	// IncludeDisabledInTasks 让「保号类」四任务（签到 / 活跃上报 / token 保活 / 余额刷新）
 	// 对已禁用（disabled）的账号也执行（schedule.include_disabled_in_tasks）。
 	// 缺省 false = 保持「禁用的跳过」既有语义；打开后禁用号照常签到保号，但**仍不参与
@@ -61,11 +82,6 @@ type Config struct {
 	// 待办并执行，与面板「执行全部待办」按钮同管线）。调度器只管时点不管实现——
 	// panel 在 scheduler 之后构造，用 SetGrowthHook 事后挂载；nil 时到点跳过。
 	GrowthHook func()
-
-	// TaskSweepHook 任务补领清扫回调（panel.RunTaskSweepOnce：把「已达标未领」
-	// 的任务奖励领掉，不跑任何行为链路）。与 GrowthHook 同款延迟挂载；nil 时
-	// ticker 到点跳过。见 issue #174：成长队列与「一键完成」都不负责这条补领链路。
-	TaskSweepHook func()
 }
 
 // Scheduler 调度器。
@@ -77,26 +93,28 @@ type Scheduler struct {
 	mu         sync.Mutex
 	adoptTried map[string]string
 
-	// schedMu 保护排程参数（时点/开关）；Reconfigure 可在运行期热改（面板保存配置时调用）。
-	// rearmSchedule/rearmBalance/rearmSweep 是「排程已变，立即重算」通知：Run 与
-	// 各周期循环各自消费，分别用独立 channel（同 channel 被多个 select 消费会丢信号）。
+	// schedMu 保护排程参数（时点/开关/节流配置）；Reconfigure/SetTaskPacing 可在运行期热改（面板保存配置时调用）。
+	// rearmSchedule/rearmBalance 是「排程已变，立即重算」通知：Run 与余额刷新循环各自消费，
+	// 分别用独立 channel（同 channel 被两个 select 消费会丢信号）。
 	schedMu       sync.Mutex
 	rearmSchedule chan struct{}
 	rearmBalance  chan struct{}
-	rearmSweep    chan struct{}
+	randInt64N    func(int64) int64
 
 	// balanceInterval 余额刷新间隔（纳秒，0=暂停）。atomic 读写：执行循环每轮读当前值，
 	// SetBalanceInterval 可任意时刻热改（面板保存配置）。
 	balanceInterval atomic.Int64
 
-	// sweepInterval 任务补领清扫间隔（纳秒，0=暂停）。语义同 balanceInterval：
-	// SetTaskSweepInterval 可热改（面板保存配置后下一轮生效）。
-	sweepInterval atomic.Int64
-
-	// lastBalanceRefresh 最近一次后台余额刷新的完成时刻（Unix 纳秒，0=尚未跑过）。
-	// 供面板「到期提醒」标注数据年龄：卡片展示的是这份快照，必须让年龄可读，
-	// 否则界面 5 秒轮询会让人误以为数据也是 5 秒级新鲜。
-	lastBalanceRefresh atomic.Int64
+	// 测活（liveness.go）：livenessFn 由 main 在 server 建好后接上；livenessInterval 定时测活间隔
+	// （纳秒，0=暂停），rearmLiveness 是它的重算通知；livenessRunning 保证全部测活和定时测活同时只跑一批。
+	livenessMu        sync.Mutex
+	livenessFn        LivenessFunc
+	providerLiveness  func(context.Context, func(context.Context) bool)
+	providerCheckin   func(context.Context, bool)
+	providerKeepalive func(context.Context, bool)
+	livenessInterval  atomic.Int64
+	rearmLiveness     chan struct{}
+	livenessRunning   atomic.Bool
 }
 
 // New 构建。
@@ -121,7 +139,7 @@ func New(cfg Config) *Scheduler {
 		adoptTried:    make(map[string]string),
 		rearmSchedule: make(chan struct{}, 1),
 		rearmBalance:  make(chan struct{}, 1),
-		rearmSweep:    make(chan struct{}, 1),
+		rearmLiveness: make(chan struct{}, 1),
 	}
 }
 
@@ -172,6 +190,133 @@ func (s *Scheduler) SetIncludeDisabledInTasks(v bool) {
 	s.schedMu.Lock()
 	s.cfg.IncludeDisabledInTasks = v
 	s.schedMu.Unlock()
+}
+
+// KeepaliveRenewBefore 返回定时保活提前续期窗口（0 = 每次定时保活均全量强制刷新）。
+func (s *Scheduler) KeepaliveRenewBefore() time.Duration {
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	return s.cfg.KeepaliveRenewBefore
+}
+
+// SetKeepaliveRenewBefore 热更新定时保活提前续期窗口（负值归 0）。
+func (s *Scheduler) SetKeepaliveRenewBefore(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	s.schedMu.Lock()
+	s.cfg.KeepaliveRenewBefore = d
+	s.schedMu.Unlock()
+}
+
+// TaskPacing 返回当前后台任务节流与随机抖动配置快照。
+func (s *Scheduler) TaskPacing() TaskPacing {
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	return s.cfg.TaskPacing
+}
+
+// SetTaskPacing 热更新后台任务节流与随机抖动配置，并唤醒周期任务按新抖动重算下一轮等待。
+func (s *Scheduler) SetTaskPacing(p TaskPacing) {
+	p.SlotJitter = max(p.SlotJitter, 0)
+	p.KindStagger = max(p.KindStagger, 0)
+	p.AccountDelay = max(p.AccountDelay, 0)
+	p.AccountJitter = max(p.AccountJitter, 0)
+	s.schedMu.Lock()
+	s.cfg.TaskPacing = p
+	s.schedMu.Unlock()
+	poke(s.rearmBalance)
+	poke(s.rearmLiveness)
+}
+
+// SetRandomSource 仅供测试注入确定性随机源；生产代码不应调用。
+func (s *Scheduler) SetRandomSource(fn func(n int64) int64) {
+	s.schedMu.Lock()
+	s.randInt64N = fn
+	s.schedMu.Unlock()
+}
+
+func (s *Scheduler) randomDuration(limit time.Duration) time.Duration {
+	if limit <= 0 {
+		return 0
+	}
+	s.schedMu.Lock()
+	fn := s.randInt64N
+	s.schedMu.Unlock()
+	if fn == nil {
+		fn = rand.Int64N
+	}
+	n := fn(int64(limit) + 1)
+	if n < 0 {
+		return 0
+	}
+	if n > int64(limit) {
+		return limit
+	}
+	return time.Duration(n)
+}
+
+func (s *Scheduler) slotJitter() time.Duration {
+	s.schedMu.Lock()
+	p := s.cfg.TaskPacing
+	s.schedMu.Unlock()
+	if !p.Configured || p.SlotJitter <= 0 {
+		return 0
+	}
+	return p.SlotJitter
+}
+
+func (s *Scheduler) kindStaggerDelay(idx int) time.Duration {
+	if idx <= 0 {
+		return 0
+	}
+	s.schedMu.Lock()
+	p := s.cfg.TaskPacing
+	s.schedMu.Unlock()
+	if !p.Configured {
+		return batchKindStagger * time.Duration(idx)
+	}
+	if p.KindStagger <= 0 {
+		return 0
+	}
+	return p.KindStagger*time.Duration(idx) + s.randomDuration(p.AccountJitter)
+}
+
+func (s *Scheduler) accountGapDelay(fallback time.Duration) time.Duration {
+	s.schedMu.Lock()
+	p := s.cfg.TaskPacing
+	s.schedMu.Unlock()
+	if !p.Configured {
+		return fallback
+	}
+	if p.AccountDelay <= 0 && p.AccountJitter <= 0 {
+		return 0
+	}
+	return p.AccountDelay + s.randomDuration(p.AccountJitter)
+}
+
+func (s *Scheduler) sleepAccountGap(ctx context.Context, fallback time.Duration) bool {
+	return sleepCtx(ctx, s.accountGapDelay(fallback))
+}
+
+// SleepAccountGap 按当前 TaskPacing（或未配置时的 fallback）在账号间休眠；ctx 取消立即返回 false。
+// 供外部多平台任务（如 Trae 国内版签到、Trae/Qoder 定时测活）复用同一套后台节流与随机抖动。
+func (s *Scheduler) SleepAccountGap(ctx context.Context, fallback time.Duration) bool {
+	return s.sleepAccountGap(ctx, fallback)
+}
+
+func (s *Scheduler) periodicWait(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	j := s.slotJitter()
+	if j <= 0 {
+		return interval
+	}
+	if j > interval {
+		j = interval
+	}
+	return interval + s.randomDuration(j)
 }
 
 func (s *Scheduler) Reconfigure(checkinHours, travelHours, activityHours, keepaliveHours, blackcatHours, growthHours []int,
@@ -372,17 +517,60 @@ func (s *Scheduler) waitSlot(ctx context.Context, next time.Time, step time.Dura
 	}
 }
 
+// schedNow 供测试替换（默认 time.Now）：Run 用它计算下一次唤醒时刻。
+var schedNow = time.Now
+
+// waitJitter 等待整点启动随机抖动延迟，同时响应 ctx 取消与 Reconfigure 重排通知，
+// 避免在长达数十秒至数十分钟的随机延迟期间修改排程或关闭任务后仍按旧快照派发。
+func (s *Scheduler) waitJitter(ctx context.Context, d time.Duration) slotWake {
+	if d <= 0 {
+		return slotFired
+	}
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return slotCancel
+	case <-s.rearmSchedule:
+		timer.Stop()
+		return slotRearm
+	case <-timer.C:
+		return slotFired
+	}
+}
+
+// cappedSlotJitter 计算本次整点槽位的随机延迟上限：若紧邻下一排程槽位不足 j，自动收缩上限避让。
+func (s *Scheduler) cappedSlotJitter(planned, firedAt time.Time) time.Duration {
+	j := s.slotJitter()
+	if j <= 0 {
+		return 0
+	}
+	if following, _ := s.nextWake(planned); !following.IsZero() {
+		gap := following.Sub(firedAt) - time.Minute
+		if gap <= 0 {
+			return 0
+		}
+		if j > gap {
+			j = gap
+		}
+	}
+	return j
+}
+
 // Run 主循环，阻塞直到 ctx 取消。
 // Reconfigure 触发 rearmSchedule 时提前唤醒重算（新时点/开关立即生效）。
 func (s *Scheduler) Run(ctx context.Context) {
+	cursor := schedNow()
+	spillover := false
 	for {
-		next, kinds := s.nextWake(time.Now())
+		next, kinds := s.nextWake(cursor)
 		if next.IsZero() {
 			// 四类任务全部禁用：不空转，等重排通知（在线改配置重新启用）或退出信号。
 			select {
 			case <-ctx.Done():
 				return
 			case <-s.rearmSchedule:
+				cursor, spillover = schedNow(), false
 				continue
 			}
 		}
@@ -390,43 +578,145 @@ func (s *Scheduler) Run(ctx context.Context) {
 		case slotCancel:
 			return
 		case slotRearm:
+			cursor, spillover = schedNow(), false
 			continue // 排程已变：重算下一次唤醒
 		case slotFired:
+			firedAt := schedNow()
+			startedOnTime := !spillover && firedAt.Sub(next) <= wakeupLateThreshold
 			// 到点任务在排程时确定（不依赖唤醒时刻的小时数），迟到唤醒也不会漏跑。
 			// 迟到唤醒（睡眠跨过槽位时刻，timer 在唤醒瞬间才到期）先等网络宽限：
 			// 唤醒瞬间 DNS 未就绪，零宽限派发等于把唯一一次补跑机会打在注定失败
-			// 的窗口里（issue #152）；准点触发零延迟不受影响。
-			if !awaitWakeupGrace(ctx, next) {
+			// 的窗口里（issue #152）；准点触发与上一槽位顺延（spillover）不额外等网络宽限。
+			if spillover {
+				if ctx.Err() != nil {
+					return
+				}
+			} else if !awaitWakeupGrace(ctx, next) {
 				return // ctx 取消：放弃本批，优雅退出
 			}
+			// 整点启动随机偏移：仅对准点触发的槽位生效（避开 :00:00 准秒齐发；迟到补跑与顺延槽位不再叠加等待）。
+			if startedOnTime {
+				if j := s.cappedSlotJitter(next, firedAt); j > 0 {
+					if delay := s.randomDuration(j); delay > 0 {
+						log.Printf("scheduler: 槽位 %s 随机延迟 %s 后启动", next.Format("15:04"), delay.Truncate(time.Second))
+						switch s.waitJitter(ctx, delay) {
+						case slotCancel:
+							return
+						case slotRearm:
+							cursor, spillover = schedNow(), false
+							continue
+						case slotFired:
+						}
+					}
+				}
+			}
 			// 唤醒时全部并行派发：每类一个 goroutine，慢任务族（如活跃上报
-			// 多号 × 间隔 ≈ 数分钟睡眠）不再阻塞同槽其他任务族；返回前等全部
-			// 任务收尾（下一轮 nextWake 照旧从"现在"起算，多轮重叠的风险与
-			// 串行版相同——nextWake 只挑现在之后的时点）。
+			// 多号 × 间隔 ≈ 数分钟睡眠）不再阻塞同槽其他任务族；返回前等全部任务收尾。
 			s.runBatch(ctx, kinds)
+			// 若本槽位准点启动（或承接上一槽位顺延），仅因随机抖动 + 多账号节流耗时自然跨过了紧邻的下一整点（<= 2h），
+			// 游标从本槽位 next 推进以补跑刚被跨过的相邻整点（如 21:00 跑完已 22:03 时不漏掉 22:00 保活）；
+			// 若跨度超过 2h（如机器长时间休眠），游标直接跳到当前时间，不重放陈旧历史槽位。
+			doneAt := schedNow()
+			following, _ := s.nextWake(next)
+			if (startedOnTime || spillover) && !following.IsZero() && !following.After(doneAt) && doneAt.Sub(following) <= 2*time.Hour {
+				cursor = next
+				spillover = true
+			} else {
+				cursor = doneAt
+				spillover = false
+			}
 		}
 	}
 }
 
+// checkinAccountDelay 签到账号间限速，避免整点全池连发撞上游 429。测试可置 0。
+var checkinAccountDelay = 1500 * time.Millisecond
+
+// keepaliveAccountDelay token 保活账号间限速，避免连发刷新撞上游 429。测试可置 0。
+var keepaliveAccountDelay = 1500 * time.Millisecond
+
+// batchKindStagger 同整点槽位多类任务错峰间隔（如 09:00 同时触发签到与旅行时错开首波）。测试可置 0。
+var batchKindStagger = 3 * time.Second
+
+// taskRetryDelay 签到/保活/余额刷新遇瞬时 429/5xx/网络错误时的基础退避间隔。测试可置 0。
+var taskRetryDelay = 3 * time.Second
+
+// taskMaxRetries 签到/保活瞬时错误最大重试次数。
+const taskMaxRetries = 2
+
+// balanceRefreshConcurrency 余额刷新最大并发数，避免全池同时建连打爆容器 DNS 或上游。
+const balanceRefreshConcurrency = 3
+
+// isSoftRateError 判断错误是否为上游 429 软限流（ErrSoftRate）。
+// 签到与余额查询内部已由 upstream.retryBillingTransient 处理 5xx/网络重试，调度层只补 429 退避，避免嵌套放大。
+func isSoftRateError(err error) bool {
+	if err == nil || upstream.IsAlreadyCheckin(err) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var ue *upstream.Error
+	return errors.As(err, &ue) && ue.Kind == upstream.ErrSoftRate
+}
+
+// isTransientKeepaliveError 判断保活刷新错误是否可安全重试：
+// 严格收敛到 upstream.IsSafeRefreshRetry（仅刷新接口自身 429 或发包前 DNS/拨号/TLS 失败），
+// 绝不对 HTTP 5xx、发包后超时/断流、12153 或代理 RouteError 重放一次性 refreshToken。
+func isTransientKeepaliveError(err error) bool {
+	return upstream.IsSafeRefreshRetry(err)
+}
+
+// fetchUserResource 查余额并在调度层补 1 次 429 退避重试（5xx/网络/DNS 重试由 upstream.retryBillingTransient 负责）。
+func (s *Scheduler) fetchUserResource(ctx context.Context, a *auth.Auth, soon time.Duration) (remain, total, expiring int64, earliestAt time.Time, earliestRemaining int64, err error) {
+	err = retryTask(ctx, 1, isSoftRateError, func() error {
+		var e error
+		remain, total, expiring, earliestAt, earliestRemaining, e = s.cfg.Upstream.UserResourceDetailedWithExpiry(a, soon)
+		return e
+	})
+	return remain, total, expiring, earliestAt, earliestRemaining, err
+}
+
+// retryTask 按给定可重试判定做有限次线性退避重试；ctx 取消立即返回当前错误。
+func retryTask(ctx context.Context, maxRetries int, retryable func(error) bool, fn func() error) error {
+	return retryTaskWithHook(ctx, maxRetries, retryable, nil, fn)
+}
+
+func retryTaskWithHook(ctx context.Context, maxRetries int, retryable func(error) bool, onRetry func(attempt int, err error, wait time.Duration), fn func() error) error {
+	err := fn()
+	for attempt := 1; err != nil && attempt <= maxRetries && retryable(err); attempt++ {
+		wait := taskRetryDelay * time.Duration(attempt)
+		if onRetry != nil {
+			onRetry(attempt, err, wait)
+		}
+		if !sleepCtx(ctx, wait) {
+			return err
+		}
+		err = fn()
+	}
+	return err
+}
+
 // runBatch 并行派发一批任务（同一唤醒时刻的多类任务），等全部完成返回。
+// 同槽位存在多类任务时按序错开（TaskPacing.KindStagger 或 batchKindStagger），避免整点多族并发砸向上游；
 // ctx 取消时由各任务内部的可取消等待快速收尾。
 func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 	var wg sync.WaitGroup
-	for _, k := range kinds {
+	for i, k := range kinds {
 		wg.Add(1)
-		go func(k taskKind) {
+		go func(idx int, k taskKind) {
 			defer wg.Done()
+			if d := s.kindStaggerDelay(idx); d > 0 && !sleepCtx(ctx, d) {
+				return
+			}
 			switch k {
 			case taskCheckin:
-				s.RunCheckinNow()
+				s.runCheckin(ctx)
 			case taskTravel:
-				s.RunTravelNow()
+				s.runTravel(ctx)
 			case taskActivity:
 				s.runActivity(ctx)
 			case taskKeepalive:
-				s.RunKeepaliveNow()
+				s.runKeepalive(ctx, false)
 			case taskBlackcat:
-				s.RunBlackcatNow()
+				s.runBlackcat(ctx)
 			case taskGrowth:
 				// 成长任务队列：回调在 panel 侧异步启动（返回不等执行完），nil 未挂载则跳过。
 				s.schedMu.Lock()
@@ -436,7 +726,7 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 					hook()
 				}
 			}
-		}(k)
+		}(i, k)
 	}
 	wg.Wait()
 }
@@ -464,28 +754,45 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // 末尾追加连登管家（streak.go）：可兑换档位自动兑换 + 抽奖次数自动抽完——
 // 连登兑换按天数解锁，挂在每日签到后即「到天数那天自动完成兑换→抽奖闭环」。
 func (s *Scheduler) RunCheckinNow() {
+	s.runCheckin(context.Background())
+}
+
+// runCheckin 签到遍历，账号间限速 checkinAccountDelay；调度层补 429 重试（5xx/网络重试由 upstream.retryBillingTransient 负责），随 ctx 取消立即退出。
+func (s *Scheduler) runCheckin(ctx context.Context) {
+	first := true
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
 	for _, st := range s.cfg.Pool.List() {
+		if ctx.Err() != nil {
+			return
+		}
 		if st.Disabled && !includeDisabled {
 			continue
+		}
+		if st.ProxyBlocked != "" {
+			continue // 代理池拦着（代理不通、在等代理、没绑代理）：请求出不去
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
-		// D4 门控：realm=global 账号无签到体系，直接跳过（不发起任何上游调用，避免风控）。
-		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级为 cn、
-		// 按 CN 处理——这是逃生门的刻意语义（纯 CN 部署锁死一切 global），与引用处一致。
-		if a.IsGlobal() {
-			continue
+		if !first {
+			if !s.sleepAccountGap(ctx, checkinAccountDelay) {
+				return
+			}
 		}
+		first = false
 		// 企业版无签到体系：上游对 POST /v2/billing/meter/daily-checkin 直接
 		// 400 code 10001「企业账号不支持该操作」。跳过签到，但**不 continue**——
 		// 下方余额查询照常跑（企业额度走 get-enterprise-user-usage 口径，且是
 		// credit_floor 判定与面板额度展示的唯一数据源）。
+		// 国际版个人号自桌面端 5.12.5 起已开放每日签到（productFeatures.DisableCheckin=false），
+		// 与国内版共用 /v2/billing/meter/{checkin-activity-status,daily-checkin}（按域走各自 base）；
+		// 后续的连登兑换 runStreakBonus 因国际版 UserGrowth 仍关闭继续跳过 global。
 		if !a.IsEnterprise() {
-			if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
+			if err := retryTask(ctx, taskMaxRetries, isSoftRateError, func() error {
+				return s.cfg.Upstream.DailyCheckin(a)
+			}); err != nil {
 				// "今天已签到"是幂等成功（上游对重复签到返回 code!=0），不再当失败打 error 行。
 				if upstream.IsAlreadyCheckin(err) {
 					s.cfg.Pool.NoteCheckinDone(st.UID)
@@ -501,24 +808,43 @@ func (s *Scheduler) RunCheckinNow() {
 				log.Printf("checkin %s: 签到成功", logfmt.Label(st.UID, st.Nickname))
 			}
 		}
-		// 分桶查余额：配置窗口内的积分单独标记，同时记录最早未来到期批次与
-		// 按自然日聚合的全部批次（首页快照与「检查」共用同一口径）。
-		remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
+		if ctx.Err() != nil {
+			return
+		}
+		// 分桶查余额：配置窗口内的积分单独标记，同时记录最早未来到期批次。
+		remain, total, expiring, earliestAt, earliestRemaining, err := s.fetchUserResource(ctx, a, expiringSoon)
 		if err != nil {
 			log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			continue
 		}
 		s.cfg.Pool.ReenableIfCredits(st.UID, remain, total)
-		s.cfg.Pool.SetCreditsSnapshot(st.UID, pool.CreditsSnapshot{
-			Remain:            remain,
-			Total:             total,
-			Expiring:          expiring,
-			EarliestAt:        earliestAt,
-			EarliestRemaining: earliestRemaining,
-			ExpiryBuckets:     poolExpiryBuckets(buckets),
-		})
+		s.cfg.Pool.SetCreditsDetailed(st.UID, remain, total, expiring, earliestAt, earliestRemaining)
 	}
-	s.RunStreakBonusNow()
+	if ctx.Err() == nil {
+		s.runStreakBonus(ctx)
+	}
+	if ctx.Err() == nil {
+		s.schedMu.Lock()
+		providerCheckin := s.providerCheckin
+		s.schedMu.Unlock()
+		if providerCheckin != nil {
+			providerCheckin(ctx, includeDisabled)
+		}
+	}
+}
+
+// SetProviderCheckin 挂载多平台账号（如 Trae 国内版）的自动与全量签到回调。
+func (s *Scheduler) SetProviderCheckin(fn func(context.Context, bool)) {
+	s.schedMu.Lock()
+	s.providerCheckin = fn
+	s.schedMu.Unlock()
+}
+
+// SetProviderKeepalive 挂载多平台账号（如商汤小浣熊）的定时保活与低频设备心跳回调。
+func (s *Scheduler) SetProviderKeepalive(fn func(context.Context, bool)) {
+	s.schedMu.Lock()
+	s.providerKeepalive = fn
+	s.schedMu.Unlock()
 }
 
 // RunActivityNow 立即对池内所有可用账号执行一次对话活跃上报。
@@ -542,6 +868,9 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		if st.Disabled && !includeDisabled {
 			continue
 		}
+		if st.ProxyBlocked != "" {
+			continue // 代理池拦着（代理不通、在等代理、没绑代理）：请求出不去
+		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.AccessTokenValue() == "" {
 			continue
@@ -550,24 +879,21 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		// 点亮 growth 连登天数 / 解锁 first_buddy 领养——这两者对企业号都是 403
 		// （「growth system is only available for personal users」），即**零收益**。
 		// 该类"静默无效"最易被忽略（日志无异常），故显式跳过，不给上游多发一次请求。
-		// 企业切换会话（token_source=enterprise_switch）同跳：report 返回 200 却被
-		// 上游静默丢弃（连登不涨），同样是零收益（见 auth.IsEnterpriseSession）。
-		if a.IsEnterpriseSession() {
+		if a.IsEnterprise() {
 			continue
 		}
 		// global 账号同样上报（PR #45 实测国际版 /v2/report 在 workbuddy.ai 上 code=0 OK，
 		// 点亮连登）；realmBase 路由/头由 upstream.billingJSON/BillingHeaders 按 realm 切，
 		// 无需改动 upstream。此处曾按「D4 门控：global 无活跃体系」跳过 global，实测该
 		// 判断不成立——国际版 /v2/report 可用，跳过即国际版账号永远点不亮连登（上游
-		// a190252 同口径修复）。checkin/travel 的 global 门控不受影响，仍跳过。
+		// a190252 同口径修复）。国际版个人号也支持签到，旅行仍仅限国内版。
 		if !first {
-			if !sleepCtx(ctx, activityAccountDelay) {
+			if !s.sleepAccountGap(ctx, activityAccountDelay) {
 				return // 优雅停机：不等限速睡满，剩余账号下轮再报
 			}
 		}
 		first = false
-		cid := fmt.Sprintf("wb2api-%d", time.Now().UnixMilli())
-		if err := s.cfg.Upstream.ReportChatActivity(a, cid, ""); err != nil {
+		if err := s.cfg.Upstream.ReportChatActivity(a, upstream.NewConversationID(), ""); err != nil {
 			log.Printf("activity %s: %v", logfmt.Label(a.UID, a.Nickname), err)
 			continue
 		}
@@ -604,85 +930,159 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 // 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
 // 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
 func (s *Scheduler) RunKeepaliveNow() {
+	s.runKeepalive(context.Background(), true)
+}
+
+// runKeepalive token 保活遍历，账号间按节流配置限速；
+// force=false（定时触发）时按 KeepaliveRenewBefore 跳过尚远未过期的账号，避免对 30 天 token 每天无条件轮换；
+// force=true（面板手动触发）始终刷新全部符合条件的账号。
+// 重试严格限定在安全窗口内：429 最多重试 2 次、发包前网络错最多补打 1 次，绝不对 5xx/发包后超时/12153/RouteError 重放旧 RT，
+// 且每次重试前记录首次失败原因，避免掩盖现场。
+func (s *Scheduler) runKeepalive(ctx context.Context, force bool) {
+	first := true
 	includeDisabled := s.includeDisabledInTasks()
+	renewBefore := s.KeepaliveRenewBefore()
+	var skipped, attempted int
 	for _, st := range s.cfg.Pool.List() {
+		if ctx.Err() != nil {
+			return
+		}
 		if st.Disabled && !includeDisabled {
 			continue
+		}
+		if st.ProxyBlocked != "" {
+			continue // 代理池拦着（代理不通、在等代理、没绑代理）：请求出不去
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
-		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+		if !force && renewBefore > 0 && !a.NeedsRefresh(renewBefore) {
+			skipped++
+			continue
+		}
+		if !first {
+			if !s.sleepAccountGap(ctx, keepaliveAccountDelay) {
+				return
+			}
+		}
+		first = false
+		attempted++
+		attempt := 0
+		label := logfmt.Label(st.UID, st.Nickname)
+		if err := retryTaskWithHook(ctx, taskMaxRetries, func(err error) bool {
+			attempt++
+			if isSoftRateError(err) {
+				return true
+			}
+			return attempt == 1 && isTransientKeepaliveError(err)
+		}, func(n int, err error, wait time.Duration) {
+			log.Printf("keepalive %s: 第 %d 次刷新失败（%v），%s 后重试", label, n, err, wait)
+		}, func() error {
+			return s.cfg.Upstream.RefreshToken(a)
+		}); err != nil {
+			log.Printf("keepalive %s: %v", label, err)
 			var ue *upstream.Error
 			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
 				if s.cfg.Pool.NoteSessionDead(st.UID) {
-					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
+					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", label, pool.SessionDeadThreshold())
 				}
 			}
 			continue
 		}
 		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
-		if err := a.SaveAtomic(); err != nil {
-			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
+		if a.FilePath != "" && !s.cfg.Upstream.HasSavedRefresh(a) {
+			if err := a.SaveAtomic(); err != nil {
+				log.Printf("keepalive %s save: %v", label, err)
+			}
+		}
+	}
+	if skipped > 0 {
+		log.Printf("keepalive: 已跳过 %d 个距过期超过 %s 的账号（本次刷新 %d 个）", skipped, renewBefore, attempted)
+	}
+	if ctx.Err() == nil {
+		s.schedMu.Lock()
+		providerKeepalive := s.providerKeepalive
+		s.schedMu.Unlock()
+		if providerKeepalive != nil {
+			providerKeepalive(ctx, includeDisabled)
 		}
 	}
 }
 
-// poolExpiryBuckets 把 upstream 的按日到期批次转换为 pool 结构。两个包字段同构，
-// 手工转换是为了不让底层 pool 反向依赖 upstream。
-func poolExpiryBuckets(in []upstream.ExpiryBucket) []pool.ExpiryBucket {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]pool.ExpiryBucket, len(in))
-	for i, b := range in {
-		out[i] = pool.ExpiryBucket{Date: b.Date, ExpireAt: b.ExpireAt, Remain: b.Remain}
-	}
-	return out
-}
-
-// RunBalanceRefreshNow 并发查询余额并更新池内 credits。
+// RunBalanceRefreshNow 限并发查询余额并更新池内 credits。
 // 账号范围：默认跳过禁用账号；schedule.include_disabled_in_tasks 打开时一并刷新
 // （轮换用法下据此判断下一个该启用谁）。注意 ReenableIfCredits 对 disabled 是
 // no-op，所以本开关**不会**导致禁用号被自动解冻——它只让已有账号的积分保持新鲜。
 // 解冻语义与签到一致（ReenableIfCredits：余额 > 0 的冷却账号自动解冻），
-// 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
+// 不做签到；token 平时不主动刷新，仅在上游返回非 12153 的 401 时由 upstream 按需刷新重试一次。
 // 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
 func (s *Scheduler) RunBalanceRefreshNow() {
+	s.runBalanceRefresh(context.Background(), false)
+}
+
+// runBalanceRefresh 限制并发数（balanceRefreshConcurrency）查询余额；
+// 调度层补 1 次 429 重试（5xx/网络/DNS 重试由 upstream.retryBillingTransient 负责），随 ctx 取消停止新派发。
+// paced=true（后台周期刷新）时在账号派发间叠加节流与随机抖动，避免多号瞬间突发打向上游；
+// paced=false（面板手动点击「刷新余额」）不额外休眠，保持交互响应。
+func (s *Scheduler) runBalanceRefresh(ctx context.Context, paced bool) {
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, balanceRefreshConcurrency)
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
+	first := true
 	for _, st := range s.cfg.Pool.List() {
+		if ctx.Err() != nil {
+			break
+		}
 		if st.Disabled && !includeDisabled {
 			continue
+		}
+		if st.ProxyBlocked != "" {
+			continue // 代理池拦着（代理不通、在等代理、没绑代理）：请求出不去
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil {
 			continue
 		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		}
+		if paced && !first {
+			if !s.sleepAccountGap(ctx, 0) {
+				<-sem
+				break
+			}
+		}
+		first = false
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
 		wg.Add(1)
-		go func(a *auth.Auth, uid string) {
+		go func(a *auth.Auth, uid string, disabled bool) {
 			defer wg.Done()
-			remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
+			defer func() { <-sem }()
+			remain, total, expiring, earliestAt, earliestRemaining, err := s.fetchUserResource(ctx, a, expiringSoon)
 			if err != nil {
 				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
+				var ue *upstream.Error
+				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !disabled {
+					if s.cfg.Pool.NoteSessionDead(uid) {
+						log.Printf("balance %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(uid, a.Nickname), pool.SessionDeadThreshold())
+					}
+				}
 				return
 			}
+			s.cfg.Pool.ClearSessionDead(uid)
 			s.cfg.Pool.ReenableIfCredits(uid, remain, total)
-			s.cfg.Pool.SetCreditsSnapshot(uid, pool.CreditsSnapshot{
-				Remain:            remain,
-				Total:             total,
-				Expiring:          expiring,
-				EarliestAt:        earliestAt,
-				EarliestRemaining: earliestRemaining,
-				ExpiryBuckets:     poolExpiryBuckets(buckets),
-			})
-			}(a, st.UID)
+			s.cfg.Pool.SetCreditsDetailed(uid, remain, total, expiring, earliestAt, earliestRemaining)
+		}(a, st.UID, st.Disabled)
 	}
 	wg.Wait()
-	s.lastBalanceRefresh.Store(time.Now().UnixNano())
 }
 
 // StartBalanceRefresh 后台周期性余额刷新（独立 ticker goroutine，ctx 取消即停）。
@@ -695,10 +1095,6 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 	}
 	s.balanceInterval.Store(int64(interval))
 	go func() {
-		// 启动即刷一轮：进程重启（含升级到带按日批次的版本）后旧 state 可能没有
-		// credits_expiry_buckets；不等第一个 ticker，首页快照就能拿到与「检查」
-		// 同口径的完整数据，避免升级后前 5 分钟仍显示旧口径。
-		s.RunBalanceRefreshNow()
 		var logged time.Duration
 		for {
 			cur := time.Duration(s.balanceInterval.Load())
@@ -715,7 +1111,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 					continue
 				}
 			}
-			timer := time.NewTimer(cur)
+			timer := time.NewTimer(s.periodicWait(cur))
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -723,84 +1119,10 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 			case <-s.rearmBalance:
 				timer.Stop() // 间隔已变：立刻按新值重算
 			case <-timer.C:
-				s.RunBalanceRefreshNow()
+				s.runBalanceRefresh(ctx, true)
 			}
 		}
 	}()
-}
-
-// StartTaskSweep 后台周期性任务补领清扫（独立 ticker goroutine，ctx 取消即停）。
-// 与 StartBalanceRefresh 同款结构；interval<=0 不启动（面板关闭开关时 main 不
-// 调用即可），运行期可用 SetTaskSweepInterval 热改间隔（下一轮生效）。
-//
-// 与成长队列（GrowthHook，小时制）的区别：队列执行的是**行为链路**（真实对话、
-// 事件上报）成本高；清扫只做 accept/claim 两条幂等读改请求，分钟级跑也几乎零
-// 负担，却能补上「达标的任务没人领奖」这条长期缺失的链路（issue #174）。
-func (s *Scheduler) StartTaskSweep(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
-	s.sweepInterval.Store(int64(interval))
-	go func() {
-		var logged time.Duration
-		for {
-			cur := time.Duration(s.sweepInterval.Load())
-			if cur != logged {
-				log.Printf("scheduler: 任务补领清扫每 %s（暂停中显示 0s）", cur)
-				logged = cur
-			}
-			if cur <= 0 {
-				// 被热改暂停：等重排通知（重新启用时唤醒）或退出。
-				select {
-				case <-ctx.Done():
-					return
-				case <-s.rearmSweep:
-					continue
-				}
-			}
-			timer := time.NewTimer(cur)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-s.rearmSweep:
-				timer.Stop() // 间隔已变：立刻按新值重算
-			case <-timer.C:
-				s.schedMu.Lock()
-				hook := s.cfg.TaskSweepHook
-				s.schedMu.Unlock()
-				if hook != nil {
-					hook()
-				}
-			}
-		}
-	}()
-}
-
-// RunTaskSweepNow 立刻跑一轮任务补领清扫（手动触发/测试用）。
-func (s *Scheduler) RunTaskSweepNow() {
-	s.schedMu.Lock()
-	hook := s.cfg.TaskSweepHook
-	s.schedMu.Unlock()
-	if hook != nil {
-		hook()
-	}
-}
-
-// SetTaskSweepHook 挂载/替换任务补领清扫回调（panel 构造晚于 scheduler，事后接线）。
-func (s *Scheduler) SetTaskSweepHook(fn func()) {
-	s.schedMu.Lock()
-	s.cfg.TaskSweepHook = fn
-	s.schedMu.Unlock()
-}
-
-// SetTaskSweepInterval 热改任务补领清扫间隔；<=0 表示暂停循环（面板关闭该开关时）。
-func (s *Scheduler) SetTaskSweepInterval(d time.Duration) {
-	if d < 0 {
-		d = 0
-	}
-	s.sweepInterval.Store(int64(d))
-	poke(s.rearmSweep)
 }
 
 // SetBalanceInterval 热改余额刷新间隔；<=0 表示暂停循环（面板关闭该开关时）。
@@ -810,18 +1132,4 @@ func (s *Scheduler) SetBalanceInterval(d time.Duration) {
 	}
 	s.balanceInterval.Store(int64(d))
 	poke(s.rearmBalance)
-}
-
-// BalanceInterval 当前余额后台刷新间隔（0=暂停）。面板 overview 据此告诉用户
-// 「到期提醒」卡片的数据节奏，而不是让 5 秒界面轮询冒充数据新鲜度。
-func (s *Scheduler) BalanceInterval() time.Duration {
-	return time.Duration(s.balanceInterval.Load())
-}
-
-// BalanceRefreshedAt 最近一次后台余额刷新的完成时刻（零值 = 尚未跑过）。
-func (s *Scheduler) BalanceRefreshedAt() time.Time {
-	if v := s.lastBalanceRefresh.Load(); v != 0 {
-		return time.Unix(0, v)
-	}
-	return time.Time{}
 }

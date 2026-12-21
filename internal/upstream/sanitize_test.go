@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 package upstream
 
 import (
@@ -8,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
 )
 
 const (
@@ -78,58 +82,7 @@ func TestUpstreamErrorCodeRewritten(t *testing.T) {
 	}
 }
 
-// DeepSeek Harness 指纹 #1（harness identity，47 B）：上游对 system prompt 开场白
-// 逐字匹配（HTTP 400 + code 11-128）。回归用例：passthrough 模式下这条原文直发上游，
-// 客户端（deepseek-harness）每次请求都带着它 → 每天首次请求必撞墙。
-func TestHarnessIdentityRewritten(t *testing.T) {
-	in := "You are an AI agent powered by DeepSeek Harness."
-	out := sanitizeText(in)
-	if strings.Contains(strings.ToLower(out), "you are an ai agent powered by deepseek harness") {
-		t.Errorf("harness identity not rewritten: %q", out)
-	}
-	if !strings.Contains(out, "DeepSeek Harness") {
-		t.Errorf("harness name should be preserved (only one word changes): %q", out)
-	}
-}
-
-// 小写形态同样必须改写：上游匹配**大小写不敏感**（实测全小写同样 400），
-// 而字面 ReplaceAll 区分大小写——指纹被 agent 抄进工具参数/代码时正是小写形态。
-func TestHarnessIdentityLowercaseRewritten(t *testing.T) {
-	in := "you are an ai agent powered by deepseek harness"
-	out := sanitizeText(in)
-	if strings.Contains(strings.ToLower(out), "powered by deepseek harness") {
-		t.Errorf("lowercase harness identity not rewritten: %q", out)
-	}
-}
-
-// DeepSeek Harness 指纹 #2（Web GUI 定向段，221 B 整串逐字命中）。
-// 回归用例：两句单独放行、拼起来才拦（上游是长串匹配），故两处各改一个词保持断链。
-func TestHarnessWebSurfaceRewritten(t *testing.T) {
-	in := `You are interacting with the user through the DeepSeek Harness Web GUI whose URL the runtime context names. When the user refers to "this page", "this GUI", or "this app" without naming another target, they mean this GUI.`
-	out := sanitizeText(in)
-	if strings.Contains(out, "without naming another target, they mean this GUI.") {
-		t.Errorf("web-surface fingerprint tail not rewritten: %q", out)
-	}
-	if strings.Contains(out, "through the DeepSeek Harness Web GUI") {
-		t.Errorf("web-surface fingerprint head not rewritten: %q", out)
-	}
-	// 语义与结构保留：两句都还在，只是各改了一个词。
-	if !strings.Contains(out, "via the DeepSeek Harness Web GUI") ||
-		!strings.Contains(out, `"this page", "this GUI", or "this app"`) {
-		t.Errorf("web-surface semantics should be preserved: %q", out)
-	}
-}
-
-// 预检命中但无完整指纹（只是提到产品名）→ 文本必须逐字节不变：
-// "DeepSeek Harness" 是这两个指纹的预检标记，误报不得改写用户正文。
-func TestHarnessMentionOnlyUntouched(t *testing.T) {
-	in := "The project name is DeepSeek Harness and it runs locally."
-	if out := sanitizeText(in); out != in {
-		t.Errorf("mention-only text must stay byte-identical: got %q want %q", out, in)
-	}
-}
-
-// // 回归：工具调用消息的 content 常为 null，而旧版 sanitizeMessages 在 content 缺失时
+// 回归：工具调用消息的 content 常为 null，而旧版 sanitizeMessages 在 content 缺失时
 // 直接 continue，整条消息连 tool_calls 一起被跳过 → arguments 里的被拦字符串原样漏出。
 func TestToolCallArgumentsSanitized(t *testing.T) {
 	msgs := []any{
@@ -437,24 +390,296 @@ func TestSanitizeMessagesScrubsReasoningField(t *testing.T) {
 	}
 }
 
+const (
+	dshGUIA = "You are interacting with the user through the DeepSeek Harness Web GUI whose URL the runtime context names."
+	dshGUIB = `When the user refers to "this page", "this GUI", or "this app" without naming another target, they mean this GUI.`
+)
+
+// 自我介绍句（11128 渠道指纹）整句换成中性句，句子之后的内容原样保留。
+func TestIdentitySentenceRewritten(t *testing.T) {
+	cases := map[string]string{
+		"You are an AI agent powered by DeepSeek Harness.":                                    "You are a helpful AI assistant.",
+		"You are an AI assistant built on DeepSeek. Use tools wisely.":                        "You are a helpful AI assistant. Use tools wisely.",
+		"You are Codex Agent, built by OpenAI.":                                               "You are a helpful AI assistant.",
+		"you are an llm TRAINED BY someone.":                                                  "You are a helpful AI assistant.",
+		"You are powered by the model named Claude Opus 4.5. The exact model ID is x-4-5.":    "You are a helpful AI assistant. The exact model ID is x-4-5.",
+		"Intro.\nYou are a coding agent powered by the deepseek-v4.1-flash model.\nTools: a.": "Intro.\nYou are a helpful AI assistant.\nTools: a.",
+		"You are an AI agent powered by DeepSeek Harness\nnext line":                          "You are a helpful AI assistant.\nnext line",
+	}
+	for in, want := range cases {
+		if got := sanitizeText(in); got != want {
+			t.Errorf("sanitizeText(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// 分词修饰宾语、不是自我介绍的句子不动；只出现动词短语时连预检都不进。
+func TestIdentityLookalikeNotTouched(t *testing.T) {
+	for _, in := range []string{
+		"You are free to use tools built by the community.",
+		"This plugin is powered by DeepSeek and made by volunteers.",
+		"You are an agent. The CLI was built by OpenAI.",
+	} {
+		if got := sanitizeText(in); got != in {
+			t.Errorf("should be untouched: %q -> %q", in, got)
+		}
+	}
+}
+
+// GUI 描述段：A 句只换句尾语序，品牌再缩成 DeepSeek，B 句不动。
+func TestDSHGUIParagraphRewritten(t *testing.T) {
+	want := "You are interacting with the user through the DeepSeek Web GUI whose URL is named in the runtime context. " + dshGUIB
+	if got := sanitizeText(dshGUIA + " " + dshGUIB); got != want {
+		t.Errorf("GUI paragraph:\n got %q\nwant %q", got, want)
+	}
+	lower := strings.ToLower(dshGUIA)
+	if got := sanitizeText(lower); strings.Contains(got, "the runtime context names") || strings.Contains(got, "harness") {
+		t.Errorf("case-insensitive GUI rewrite failed: %q", got)
+	}
+}
+
+// 品牌词只认散文里的空格形式，路径、包名、标识符里的连字符和下划线形式不动。
+func TestDSHBrandRewrittenOnlyInProse(t *testing.T) {
+	if got := sanitizeText("Built with DeepSeek\tHarness today"); got != "Built with DeepSeek today" {
+		t.Errorf("brand not reduced: %q", got)
+	}
+	for _, in := range []string{
+		"github.com/deepseek-ai/deepseek-harness/tree/main",
+		"import deepseek_harness as dsh",
+		"/opt/deepseek-harness/app",
+		"a test harness for DeepSeek",
+	} {
+		if got := sanitizeText(in); got != in {
+			t.Errorf("identifier should be untouched: %q -> %q", in, got)
+		}
+	}
+}
+
+// OhMyOpenCode 子代理身份串：连在一起才是指纹，两半各自出现不动。
+func TestOmOIdentityRewritten(t *testing.T) {
+	in := "You are Sisyphus-Junior - Focused executor from OhMyOpenCode, a helper."
+	if got := sanitizeText(in); got != "You are Sisyphus-Junior - Focused executor, a helper." {
+		t.Errorf("OmO not rewritten: %q", got)
+	}
+	for _, in := range []string{"Sisyphus-Junior alone", "from OhMyOpenCode alone"} {
+		if got := sanitizeText(in); got != in {
+			t.Errorf("half should be untouched: %q -> %q", in, got)
+		}
+	}
+}
+
+// 改写结果再过一遍不再变化。
+func TestChannelFingerprintRewriteIdempotent(t *testing.T) {
+	for _, in := range []string{
+		dshGUIA + " " + dshGUIB,
+		"You are an AI agent powered by DeepSeek Harness. Be brief.",
+		"Sisyphus-Junior - Focused executor from OhMyOpenCode",
+	} {
+		once := sanitizeText(in)
+		if twice := sanitizeText(once); twice != once {
+			t.Errorf("not idempotent: %q -> %q -> %q", in, once, twice)
+		}
+	}
+}
+
+// 作用域：和其他规则一样，user、assistant、tool 消息里的渠道指纹也改。
+func TestChannelFingerprintScrubbedInEveryRole(t *testing.T) {
+	ms := []any{
+		map[string]any{"role": "system", "content": "You are an AI agent powered by DeepSeek Harness."},
+		map[string]any{"role": "user", "content": dshGUIA + " " + dshGUIB},
+		map[string]any{"role": "assistant", "content": "You are a coding agent powered by the deepseek-v4.1-flash model."},
+		map[string]any{"role": "tool", "content": "Sisyphus-Junior - Focused executor from OhMyOpenCode"},
+	}
+	if !sanitizeMessages(ms) {
+		t.Fatal("expected change")
+	}
+	for i, m := range ms {
+		c := m.(map[string]any)["content"].(string)
+		if containsFoldASCII(c, "harness") || strings.Contains(c, "powered by") || strings.Contains(c, "OhMyOpenCode") {
+			t.Errorf("message %d still carries fingerprint: %q", i, c)
+		}
+	}
+}
+
+// Codex / Claude Code 系 system prompt 的 workspace root 短语：system 级内容里命中后
+// 改成语序自然的 root of the workspace，语义不变，同时不再撞上游的渠道指纹。
+func TestWorkspaceRootRewritten(t *testing.T) {
+	in := "Relative paths resolve from the workspace root; absolute paths identify files."
+	want := "Relative paths resolve from the root of the workspace; absolute paths identify files."
+	if got := systemContent(t, in); got != want {
+		t.Errorf("not rewritten:\n got %q\nwant %q", got, want)
+	}
+}
+
+// systemContent 把单段内容包成 system 消息走一遍 sanitizeMessages，返回净化后的 content。
+func systemContent(t *testing.T, in string) string {
+	t.Helper()
+	msgs := []any{map[string]any{"role": "system", "content": in}}
+	sanitizeMessages(msgs)
+	got, ok := msgs[0].(map[string]any)["content"].(string)
+	if !ok {
+		t.Fatalf("content 不是字符串: %#v", msgs[0])
+	}
+	return got
+}
+
+// 大小写不敏感，空格与制表符都算分隔。
+func TestWorkspaceRootCaseAndSeparator(t *testing.T) {
+	for _, in := range []string{
+		"from the workspace root here",
+		"from the Workspace root here",
+		"from the WORKSPACE ROOT here",
+		"from the workspace\troot here",
+	} {
+		if got := systemContent(t, in); got != "from the root of the workspace here" {
+			t.Errorf("%q -> %q", in, got)
+		}
+	}
+}
+
+// 词边界：只有独立的 workspace root 才动，更长单词里的子串保持原样。
+func TestWorkspaceRootWordBoundary(t *testing.T) {
+	for _, in := range []string{
+		"a workspace rooter tool",
+		"myworkspace root probe",
+		"the workspaceroot is fine",
+	} {
+		if got := systemContent(t, in); got != in {
+			t.Errorf("should be untouched: %q -> %q", in, got)
+		}
+	}
+}
+
+// 改写结果再过一遍不再变化。
+func TestWorkspaceRootIdempotent(t *testing.T) {
+	once := systemContent(t, "from the workspace root here")
+	if twice := systemContent(t, once); twice != once {
+		t.Errorf("not idempotent: %q -> %q", once, twice)
+	}
+}
+
+// Hy-ou fork 定制回归：DeepSeek Harness 的 @ 路径引用说明段在上游按整段逐字拦截。
+// 上游 v1.16 只对 system 做 workspace root 改写；这里确保任何角色里的原文都会断链，
+// 同时保留段落其余内容与语义，且重复净化不再变化。
+func TestHarnessPathRefRewrittenInEveryRole(t *testing.T) {
+	const in = `Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve from the workspace root; absolute paths identify files or directories on the host. A trailing slash marks a directory: list it when its contents matter. Anything else is a file: use the read tool when its contents are needed, and do not claim to have inspected it before reading. @"..." quotes a path containing spaces.`
+	for _, role := range []string{"system", "user", "assistant", "tool"} {
+		ms := []any{map[string]any{"role": role, "content": in}}
+		if !sanitizeMessages(ms) {
+			t.Fatalf("%s: expected @ path-ref fingerprint to change", role)
+		}
+		got := ms[0].(map[string]any)["content"].(string)
+		if strings.Contains(got, "Relative paths resolve from the ") {
+			t.Errorf("%s: original @ path-ref fingerprint survived: %q", role, got)
+		}
+		if !strings.Contains(got, `@"..." quotes a path containing spaces.`) {
+			t.Errorf("%s: tail should be preserved: %q", role, got)
+		}
+		if twice := sanitizeText(got); twice != got {
+			t.Errorf("%s: rewrite should be idempotent: %q -> %q", role, got, twice)
+		}
+	}
+	// 不含任何预检标记的普通目录文案不应被这条规则或 workspace-root 规则改写。
+	plain := "Relative paths resolve from the workspace root; absolute paths identify files."
+	if got := sanitizeText(plain); got != plain {
+		t.Errorf("plain text without fingerprint should stay untouched: %q", got)
+	}
+}
+
+// 作用域：只有 system / developer 级内容替换；user、assistant、tool、无 role
+// 以及工具调用的 arguments 一律逐字保留——那是用户的真实字面内容。
+func TestWorkspaceRootOnlySystemLevel(t *testing.T) {
+	const in = `mkdir "workspace root"`
+	const wantIn = `mkdir "root of the workspace"`
+	argsJSON, err := json.Marshal(map[string]string{"cmd": in})
+	if err != nil {
+		t.Fatalf("构造工具参数失败: %v", err)
+	}
+	wantArgs := string(argsJSON)
+	msgs := []any{
+		map[string]any{"role": "system", "content": in},
+		map[string]any{"role": "developer", "content": in},
+		map[string]any{"role": "user", "content": in},
+		map[string]any{"role": "assistant", "content": in},
+		map[string]any{"role": "tool", "content": in},
+		map[string]any{"content": in},
+		map[string]any{
+			"role":    "assistant",
+			"content": nil,
+			"tool_calls": []any{map[string]any{
+				"id":   "c1",
+				"type": "function",
+				"function": map[string]any{
+					"name":      "run",
+					"arguments": wantArgs,
+				},
+			}},
+		},
+	}
+	sanitizeMessages(msgs)
+
+	wantSystems := map[int]string{0: wantIn, 1: wantIn}
+	for i, m := range msgs {
+		got, _ := m.(map[string]any)["content"].(string)
+		if want, ok := wantSystems[i]; ok {
+			if got != want {
+				t.Errorf("msg %d 应替换: got %q want %q", i, got, want)
+			}
+			continue
+		}
+		if i == 6 {
+			continue // content 为 nil，arguments 单独断言
+		}
+		if got != in {
+			t.Errorf("msg %d 不应改动: got %q want %q", i, got, in)
+		}
+	}
+	fn := msgs[6].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	args := fn["arguments"].(string)
+	if args != wantArgs {
+		t.Errorf("工具参数不应改动: %q", args)
+	}
+	if !json.Valid([]byte(args)) {
+		t.Fatalf("工具参数不是合法 JSON: %q", args)
+	}
+}
+
+// workspace root 不再单独把文本拖进完整净化链：review 5881990497 第四条指出，
+// 只含该短语的工具参数曾被 sanitizeKvRe 删掉 cc_version=1 而变成无效 JSON。
+func TestWorkspaceRootDoesNotTriggerKvStrip(t *testing.T) {
+	const args = `{"command":"echo workspace root; cc_version=1"}`
+	msgs := []any{map[string]any{
+		"role":    "assistant",
+		"content": nil,
+		"tool_calls": []any{map[string]any{
+			"id":   "c1",
+			"type": "function",
+			"function": map[string]any{
+				"name":      "run",
+				"arguments": args,
+			},
+		}},
+	}}
+	if sanitizeMessages(msgs) {
+		t.Fatal("不应有任何改动")
+	}
+	got := msgs[0].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)["arguments"].(string)
+	if got != args {
+		t.Fatalf("arguments 被改动: %q", got)
+	}
+	if !json.Valid([]byte(got)) {
+		t.Fatalf("arguments 已不是合法 JSON: %q", got)
+	}
+}
+
+func TestContainsFoldASCII(t *testing.T) {
+	if !containsFoldASCII("xx DeepSeek HARNESS", "harness") || containsFoldASCII("harnes", "harness") || containsFoldASCII("", "a") {
+		t.Fatal("containsFoldASCII wrong")
+	}
+}
+
 // newTestUpstream 起一个假上游并捕获请求。
 func newTestUpstream(t *testing.T, h http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(h)
-}
-
-// DeepSeek Harness 指纹 #3（@ 路径引用说明段，407 B 整段逐字命中，2026-11-05 实测）：
-// 上游对整段做逐字匹配，句中改一个词（from → against）即可断链，语义不变。
-func TestHarnessPathRefRewritten(t *testing.T) {
-	in := `Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve from the workspace root; absolute paths identify files or directories on the host. A trailing slash marks a directory: list it when its contents matter. Anything else is a file: use the read tool when its contents are needed, and do not claim to have inspected it before reading. @"..." quotes a path containing spaces.`
-	out := sanitizeText(in)
-	if strings.Contains(out, "Relative paths resolve from the workspace root") {
-		t.Errorf("@ path-ref fingerprint not rewritten: %q", out)
-	}
-	if !strings.Contains(out, "Relative paths resolve against the workspace root") {
-		t.Errorf("@ path-ref rewrite should preserve semantics: %q", out)
-	}
-	if !strings.Contains(out, `@"..." quotes a path containing spaces.`) {
-		t.Errorf("@ path-ref tail should be preserved: %q", out)
-	}
 }

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 package server
 
 import (
@@ -14,13 +18,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/redisstore"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/usage"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/pool"
+	"github.com/yreidev/workbuddy2api-panel/internal/prompt"
+	"github.com/yreidev/workbuddy2api-panel/internal/redisstore"
+	"github.com/yreidev/workbuddy2api-panel/internal/session"
+	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
+	"github.com/yreidev/workbuddy2api-panel/internal/upstream/upstreamtest"
+	"github.com/yreidev/workbuddy2api-panel/internal/usage"
 )
 
 // TestMain 默认关闭聊天表格日志（chatLogEnabled=false），消除 go test 期间的 stdout 噪音。
@@ -167,10 +172,10 @@ func TestChatBadParamsFailsFastWithoutPenalty(t *testing.T) {
 	}
 }
 
-// TestChatQueueFullFailsFastWithoutPenalty 上游 429 + code 6021「queue.full.title」
-// 是渠道级容量满载（推理集群排队打满），**不是账号问题**（2026-10-15 实案：按
-// 限流逐号软冷却，2 秒绞杀整池健康号）。端到端断言：不轮转（只打一次上游）、
-// 直接回 503 + upstream_busy（可重试语义）、账号零惩罚（无冷却/无熔断/无连败）。
+// TestChatQueueFullFailsFastWithoutPenalty 上游 429 + code 6021（容量排队满）是渠道级的，
+// **不是账号问题**（上游 linguo2625469 2026-10-15 实测：按限流逐号软冷却，2 秒内整池健康号
+// 全被冷却）。端到端断言：不轮转（只打一次上游）、直接回 503 + upstream_busy（可重试语义）、
+// 账号零惩罚（无冷却/无熔断/无连败）。
 func TestChatQueueFullFailsFastWithoutPenalty(t *testing.T) {
 	calls := map[string]int{}
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
@@ -484,49 +489,6 @@ func TestApplyErrorPolicyNotFoundUsesFixedBase(t *testing.T) {
 			t.Errorf("call %d: 404 cool_remaining_sec=%d want ~%d（固定基数 %ds，非 soft_rate）",
 				i, st.CoolRemaining, notFoundSec, notFoundSec)
 		}
-	}
-}
-
-// TestApplyErrorPolicyChannelRefusedDoesNotDisable 11128 与 11140 的 msg 同为
-// "request illegal"，但语义相反：
-//   - 11128 通道校验失败 → 账号健康（官方客户端可正常使用），不得禁用/冷却；
-//   - 11140 账号被上游限制 → 硬禁用，等用户在 WorkBuddy 申诉解除；
-//   - 11140 的模型级限流变体 → 仍是软限流，不能误禁用。
-//
-// 回归点：只看文案的旧实现会把 11128 判成账号封禁，硬禁用健康账号（issue 1849
-// 同款误伤：用户官方客户端能用，面板里却被标成 banned）。
-func TestApplyErrorPolicyChannelRefusedDoesNotDisable(t *testing.T) {
-	cases := []struct {
-		name         string
-		body         string
-		kind         upstream.ErrKind
-		wantDisabled bool
-		wantCooling  bool
-	}{
-		{"11128 channel refused", `{"code":"11-128","msg":"request illegal","displayTips":{"en":"This call failed channel verification, possibly because it was not sent from an official client."}}`, upstream.ErrChannelRefused, false, false},
-		{"11140 account restricted", `{"code":11140,"msg":"request illegal"}`, upstream.ErrAccountFault, true, false},
-		{"11140 rate-limiting variant", `{"code":11140,"msg":"The model provider is rate-limiting requests."}`, upstream.ErrSoftRate, false, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := upstream.Classify(400, tc.body); got != tc.kind {
-				t.Fatalf("Classify=%v want %v", got, tc.kind)
-			}
-			p := pool.New("")
-			p.Add(&auth.Auth{UID: "u1"})
-			h := NewHandler(Config{Pool: p})
-			h.applyErrorPolicy("u1", tc.kind, tc.body, "glm-5.2", nil)
-			st, _ := p.Status("u1")
-			if st.Disabled != tc.wantDisabled {
-				t.Errorf("disabled=%v want %v (%+v)", st.Disabled, tc.wantDisabled, st)
-			}
-			if st.Cooling != tc.wantCooling {
-				t.Errorf("cooling=%v want %v (%+v)", st.Cooling, tc.wantCooling, st)
-			}
-			if !tc.wantDisabled && st.ErrTotal != 0 {
-				t.Errorf("不罚号路径不应累计错误计数: err_total=%d", st.ErrTotal)
-			}
-		})
 	}
 }
 
@@ -968,10 +930,31 @@ func TestChatModelForbiddenByAccountTypeReturns400(t *testing.T) {
 	if st := p.ModelBlockedForRealm("gpt-5.6-sol", "global"); !st.Blocked || st.Count != 1 {
 		t.Fatalf("global 账号应写入模型级避让: %+v", st)
 	}
+	// 11158 按账号类型定死：加进号不接的模型名单一直屏蔽，不进到期避让表。
+	if st, _ := p.Status("g1"); len(st.BlockedModels) != 1 || !st.BlockedModels[0].Auto || st.BlockedModels[0].Model != "gpt-5.6-sol" || len(st.RateLimitedModels) != 0 {
+		t.Fatalf("g1 应自动把 gpt-5.6-sol 加进名单: %+v", st)
+	}
 }
 
 func TestModelsEndpoint(t *testing.T) {
-	h := NewHandler(Config{Pool: testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}), Upstream: upstream.New()})
+	// 模型目录是包级缓存：前后都清空，不读别的用例留下的目录，也不让空缓存去连真实上游
+	resetModels := func() {
+		dynamicModelsCache.Lock()
+		dynamicModelsCache.ids = nil
+		dynamicModelsCache.fetched = time.Time{}
+		dynamicModelsCache.lastFail = time.Time{}
+		dynamicModelsCache.Unlock()
+	}
+	resetModels()
+	t.Cleanup(resetModels)
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		return 200, `{"code":0,"data":{"models":[
+			{"id":"glm-5.2","supportsImages":true,"reasoning":{"supportedEfforts":["low","high","max"],"defaultEffort":"high"}},
+			{"id":"fixture-text-only","maxInputTokens":8192,"maxOutputTokens":1024},
+			{"id":"deepseek-v3.2"},{"id":"kimi-k2"},{"id":"hunyuan-t1"}],
+			"agents":[{"name":"cli","models":["glm-5.2","fixture-text-only","deepseek-v3.2","kimi-k2","hunyuan-t1"]}]}}`, false
+	})
+	h := NewHandler(Config{Pool: testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}), Upstream: up})
 	req := httptest.NewRequest("GET", "/v1/models", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -987,14 +970,31 @@ func TestModelsEndpoint(t *testing.T) {
 	if len(data) < 5 {
 		t.Errorf("models count=%d", len(data))
 	}
-	found := false
+	foundVision, foundText := false, false
 	for _, m := range data {
-		if m.(map[string]any)["id"] == "cn:glm-5.2" {
-			found = true
+		model := m.(map[string]any)
+		switch model["id"] {
+		case "cn:glm-5.2":
+			foundVision = true
+			if model["supports_images"] != true || !jsonEqual(model["modalities"], map[string][]string{"input": {"text", "image"}}) {
+				t.Errorf("视觉声明 = %v", model)
+			}
+			for _, field := range []string{"reasoning_supported_efforts", "supported_reasoning_levels"} {
+				if !jsonEqual(model[field], []string{"low", "high", "max"}) {
+					t.Errorf("%s = %v", field, model[field])
+				}
+			}
+		case "cn:fixture-text-only":
+			foundText = true
+			for _, field := range []string{"supports_images", "modalities", "reasoning_supported_efforts", "supported_reasoning_levels"} {
+				if value, ok := model[field]; ok {
+					t.Errorf("未声明能力时 %s 应省略，got %v", field, value)
+				}
+			}
 		}
 	}
-	if !found {
-		t.Error("cn:glm-5.2 missing")
+	if !foundVision || !foundText {
+		t.Errorf("国内模型缺失：视觉=%v，文本=%v", foundVision, foundText)
 	}
 }
 
@@ -1137,7 +1137,7 @@ func TestModelsNegativeCacheOnFetchFailure(t *testing.T) {
 	dynamicModelsCache.lastFail = time.Time{}
 	dynamicModelsCache.Unlock()
 
-	var calls atomic.Int32 // FetchModels 企业/v3 两路并发探测回调，计数须原子
+	var calls atomic.Int32 // 企业号会两路并发探测，计数统一用原子
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		calls.Add(1)
 		return 500, `boom`, false
@@ -1154,9 +1154,9 @@ func TestModelsNegativeCacheOnFetchFailure(t *testing.T) {
 			t.Fatalf("req %d: code=%d body=%s", i, rec.Code, rec.Body)
 		}
 	}
-	// 一轮探测 = 2 次上游调用（企业端点 + /v3/config 并发，两路全失败才进负缓存）。
-	if got := calls.Load(); got != 2 {
-		t.Errorf("want 2 probes (console + v3), got %d", got)
+	// 个人号一轮探测 = 1 次 /v3/config。
+	if got := calls.Load(); got != 1 {
+		t.Errorf("want 1 probe (v3), got %d", got)
 	}
 
 	// 冷却期结束（把失败时间戳拨回 10 分钟前）→ 应重新 fetch。
@@ -1168,8 +1168,8 @@ func TestModelsNegativeCacheOnFetchFailure(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("after cooldown: code=%d", rec.Code)
 	}
-	if got := calls.Load(); got != 4 {
-		t.Errorf("want 4 probes after cooldown (2 rounds x 2), got %d", got)
+	if got := calls.Load(); got != 2 {
+		t.Errorf("want 2 probes after cooldown (2 rounds x 1), got %d", got)
 	}
 }
 
@@ -1305,6 +1305,40 @@ func TestStatusPortraitFields(t *testing.T) {
 	}
 	if st.LastErrTime.IsZero() {
 		t.Error("last_err should be set")
+	}
+}
+
+// TestReadyz 就绪探针：平时 200（与账号是否可用无关，空池也是 200）；停机开始后 503，/healthz 不受影响。
+func TestReadyz(t *testing.T) {
+	t.Cleanup(func() { draining.Store(false) })
+	h := NewHandler(Config{Pool: pool.New(""), Upstream: upstream.New(), APIKey: "k"})
+	get := func(path string) (int, map[string]any) {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("%s not json: %v body=%s", path, err, rec.Body)
+		}
+		if rec.Header().Get("X-Service") != ServiceName {
+			t.Errorf("%s X-Service=%q", path, rec.Header().Get("X-Service"))
+		}
+		return rec.Code, resp
+	}
+
+	// 空池：/healthz 503（暂不可服务），/readyz 仍 200（实例没在停机，不该被摘流量）；无需鉴权
+	if code, resp := get("/readyz"); code != http.StatusOK || resp["ready"] != true {
+		t.Fatalf("readyz before drain code=%d resp=%v want 200 ready=true", code, resp)
+	}
+	if code, _ := get("/healthz"); code != http.StatusServiceUnavailable {
+		t.Fatalf("healthz code=%d want 503 (empty pool)", code)
+	}
+
+	SetDraining()
+	if code, resp := get("/readyz"); code != http.StatusServiceUnavailable || resp["ready"] != false || resp["draining"] != true {
+		t.Fatalf("readyz after drain code=%d resp=%v want 503 ready=false draining=true", code, resp)
+	}
+	if code, _ := get("/healthz"); code != http.StatusServiceUnavailable {
+		t.Fatalf("healthz after drain code=%d want 503 (unchanged semantics)", code)
 	}
 }
 
@@ -1489,7 +1523,7 @@ func TestContentBlockedTriggersDegradedRetry(t *testing.T) {
 				return &http.Response{
 					StatusCode: 400,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"code":"11-128","msg":"blocked by security policy"}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"code":11128,"msg":"blocked by security policy"}`)),
 				}, nil
 			}
 			return &http.Response{
@@ -1528,7 +1562,7 @@ func TestContentBlockedStickyDegraded(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		if !firstCall {
 			firstCall = true
-			return 400, `{"code":"11-128","msg":"blocked by security policy"}`, false
+			return 400, `{"code":11128,"msg":"blocked by security policy"}`, false
 		}
 		return 200, sseOK, true
 	})
@@ -1555,7 +1589,7 @@ func TestContentBlockedStickyDegraded(t *testing.T) {
 // 400 content_blocked 防火墙文案（不轮转、不暴露账号/上游错误码）。
 func TestContentBlockedCustomModeDoesNotDegrade(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		return 400, `{"code":"11-128","msg":"blocked by security policy"}`, false
+		return 400, `{"code":11128,"msg":"blocked by security policy"}`, false
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "custom", PromptText: "SYS"})
@@ -1580,7 +1614,7 @@ func TestContentBlockedCustomModeDoesNotDegrade(t *testing.T) {
 	}
 	// 错误透传（error-passthrough，吸收上游 5755fe3）：message 装上游 body 原文
 	// （code/msg 原样），客户端必须看到真实错误才能排查；gateway_hint 并列补充。
-	if !strings.Contains(rec.Body.String(), "11-128") {
+	if !strings.Contains(rec.Body.String(), "11128") {
 		t.Errorf("message should carry upstream original body (passthrough): %s", rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), "gateway_hint") {
@@ -1594,7 +1628,7 @@ func TestContentBlockedCustomModeDoesNotDegrade(t *testing.T) {
 // TestContentBlockedDoesNotPenalizeAccount ErrContentBlocked 不罚账号（无冷却/熔断/NoteError）。
 func TestContentBlockedDoesNotPenalizeAccount(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		return 400, `{"code":"11-128","msg":"blocked by security policy"}`, false
+		return 400, `{"code":11128,"msg":"blocked by security policy"}`, false
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	// 熔断阈值 1：若误罚 NoteError 一次即熔断；content_blocked 不应喂熔断。
@@ -1657,10 +1691,8 @@ func TestCustomModeFingerprintSanitizePreserved(t *testing.T) {
 	if !strings.Contains(out, customSys) {
 		t.Errorf("out body should contain custom system prompt: %s", out)
 	}
-	if strings.Contains(out, "official CLI for Claude.") && strings.Contains(out, "You are Claude Code, Anthropic's") {
-		// 旧 system 原文（含句点）不应以 system 角色出现；但 sanitize 把它改写为
-		// "...official CLI tool for Claude."，所以原文 fingerprint 串应消失。
-	}
+	// 旧 system 原文（含句点）不应以 system 角色出现；sanitize 把它改写为
+	// "...official CLI tool for Claude."，所以原文 fingerprint 串应消失。
 	// 原始指纹串（逐字精确匹配）在出站 body 中应被改写：
 	// "official CLI for Claude." → "official CLI tool for Claude."
 	// "Main branch (" → "Default branch ("
@@ -1963,94 +1995,147 @@ func TestChatMarkupRepairStrictModeRejectsUndeclaredTool(t *testing.T) {
 	}
 }
 
-// TestChatHiddenModelRejected models.hidden 黑名单：点名调用直接 400 拒绝，
-// 不打上游、不占选号；未隐藏的模型照常放行。
-func TestChatHiddenModelRejected(t *testing.T) {
-	var calls int
-	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		calls++
-		return 200, sseOK, true
-	})
-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up, ModelsHidden: []string{"glm-5.2", "global:secret-model"}})
-
-	post := func(model string) *httptest.ResponseRecorder {
+// TestChatConversationIDFromFirstReply 客户端没给 conversation_id 时的出站 X-Conversation-ID：
+// 对话第一个请求新生成一个（官方新会话的形状，不是轮次 id），之后多轮不变；开头逐字相同、第一条
+// 回复不同的两段对话第二轮起各用各的（见 session/convids.go）。客户端给的 conversation_id 原样
+// 透传。网关不再自动补 prompt_cache_key，客户端自己带的照转。
+func TestChatConversationIDFromFirstReply(t *testing.T) {
+	var mu sync.Mutex
+	var convIDs, turnIDs, cacheKeys []string
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "/chat/completions") {
+				raw, _ := io.ReadAll(r.Body)
+				var obj struct {
+					PromptCacheKey *string `json:"prompt_cache_key"`
+				}
+				_ = json.Unmarshal(raw, &obj)
+				key := "<无>"
+				if obj.PromptCacheKey != nil {
+					key = *obj.PromptCacheKey
+				}
+				mu.Lock()
+				convIDs = append(convIDs, r.Header.Get("X-Conversation-ID"))
+				turnIDs = append(turnIDs, r.Header.Get("X-Conversation-Request-ID"))
+				cacheKeys = append(cacheKeys, key)
+				mu.Unlock()
+			}
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseOK)),
+			}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
+	}
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up, SoftCooldown: time.Minute})
+	for _, body := range []string{
+		// 0：对话第一个请求
+		`{"model":"glm-5.2","messages":[{"role":"user","content":"你好"}]}`,
+		// 1、2：同一段对话的第 2、3 轮
+		`{"model":"glm-5.2","messages":[{"role":"user","content":"你好"},{"role":"assistant","content":"你好！有什么可以帮你？"},{"role":"user","content":"写一首诗"}]}`,
+		`{"model":"glm-5.2","messages":[{"role":"user","content":"你好"},{"role":"assistant","content":"你好！有什么可以帮你？"},{"role":"user","content":"写一首诗"},{"role":"assistant","content":"春眠不觉晓"},{"role":"user","content":"再来一首"}]}`,
+		// 3：开头相同、第一条回复不同的另一段对话
+		`{"model":"glm-5.2","messages":[{"role":"user","content":"你好"},{"role":"assistant","content":"嗨，今天想聊点什么？"},{"role":"user","content":"写一首诗"}]}`,
+		// 4：客户端给了会话 id，也自带 prompt_cache_key
+		`{"model":"glm-5.2","messages":[{"role":"user","content":"你好"}],"metadata":{"conversation_id":"conv-client"},"prompt_cache_key":"client-key"}`,
+	} {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
 		rec := httptest.NewRecorder()
-		body := []byte(`{"model":"` + model + `","messages":[]}`)
-		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(body)))
-		return rec
-	}
-
-	// 裸名隐藏 → 裸名 / cn: / global: 三种写法都拒绝
-	for _, model := range []string{"glm-5.2", "cn:glm-5.2", "global:glm-5.2"} {
-		rec := post(model)
-		if rec.Code != http.StatusBadRequest {
-			t.Errorf("model %q: code=%d, want 400", model, rec.Code)
-		}
-		if !strings.Contains(rec.Body.String(), "model_unavailable") {
-			t.Errorf("model %q: body=%s, want model_unavailable", model, rec.Body.String())
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 		}
 	}
-	// 前缀精确隐藏：只藏 global 域
-	if rec := post("global:secret-model"); rec.Code != http.StatusBadRequest {
-		t.Errorf("global:secret-model: code=%d, want 400", rec.Code)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(convIDs) != 5 {
+		t.Fatalf("want 5 chat calls, got %d", len(convIDs))
 	}
-	if calls != 0 {
-		t.Errorf("hidden models must not reach upstream: calls=%d", calls)
+	if !upstreamtest.UUIDv7.MatchString(convIDs[0]) || !upstreamtest.UUIDv7Hex.MatchString(turnIDs[0]) {
+		t.Fatalf("对话第一个请求：X-Conversation-ID = %q、轮次 id = %q，应是官方新会话的形状", convIDs[0], turnIDs[0])
 	}
-
-	// cn:secret-model 不在黑名单 → 放行并打到上游
-	rec := post("cn:secret-model")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("cn:secret-model: code=%d body=%s, want 200", rec.Code, rec.Body.String())
+	if convIDs[1] == "" || convIDs[1] == turnIDs[1] || convIDs[1] != convIDs[2] {
+		t.Fatalf("有了第一条回复后会话 id 应固定且不是轮次 id: %q / %q（轮次 %q）", convIDs[1], convIDs[2], turnIDs[1])
 	}
-	if calls != 1 {
-		t.Errorf("allowed model: upstream calls=%d, want 1", calls)
+	if convIDs[3] == convIDs[1] {
+		t.Fatalf("第一条回复不同的两段对话不应共用会话 id: %q", convIDs[3])
+	}
+	if convIDs[4] != "conv-client" {
+		t.Fatalf("客户端的 conversation_id 应原样透传: got %q", convIDs[4])
+	}
+	for i := 0; i < 4; i++ {
+		if cacheKeys[i] != "<无>" {
+			t.Fatalf("第 %d 次：网关不应自动补 prompt_cache_key，got %q", i+1, cacheKeys[i])
+		}
+	}
+	if cacheKeys[4] != "client-key" {
+		t.Fatalf("客户端自带的 prompt_cache_key 应原样转发: got %q", cacheKeys[4])
 	}
 }
 
-// TestModelsHiddenFiltered models.hidden 黑名单：/v1/models 列表里过滤掉隐藏模型。
-// 用包级 dynamicModelsCache 预置目录，避免联网拉取。
-func TestModelsHiddenFiltered(t *testing.T) {
-	dynamicModelsCache.Lock()
-	dynamicModelsCache.ids = []upstream.ModelInfo{{ID: "glm-5.2"}, {ID: "deepseek-v3"}}
-	dynamicModelsCache.fetched = time.Now()
-	dynamicModelsCache.Unlock()
-	defer func() {
-		dynamicModelsCache.Lock()
-		dynamicModelsCache.ids = nil
-		dynamicModelsCache.fetched = time.Time{}
-		dynamicModelsCache.lastFail = time.Time{}
-		dynamicModelsCache.Unlock()
-	}()
-
-	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		return 200, `{"data":[]}`, false
-	})
-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up, ModelsHidden: []string{"deepseek-v3"}})
-
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("code=%d body=%s, want 200", rec.Code, rec.Body.String())
+// TestChatConversationIDSameAcrossAccounts 客户端没给 conversation_id 时，换号重试、换号续聊都用这段
+// 对话原来的出站会话 id：上游有的模型按会话 id 缓存、不认号（2026-10-28 生产实测，见 session/convids.go）。
+// 三轮对话每轮第一次出站都失败、换号重试，所有出站请求的会话 id 都相同。
+func TestChatConversationIDSameAcrossAccounts(t *testing.T) {
+	type call struct {
+		turn        int
+		uid, convID string
 	}
-	var resp struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
+	var mu sync.Mutex
+	var calls []call
+	turn := 0
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			status, ct, body := 200, "text/event-stream", sseOK
+			if strings.Contains(r.URL.Path, "/chat/completions") {
+				mu.Lock()
+				first := len(calls) == 0 || calls[len(calls)-1].turn != turn
+				calls = append(calls, call{turn, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer at-"), r.Header.Get("X-Conversation-ID")})
+				mu.Unlock()
+				if first {
+					status, ct, body = 500, "application/json", `{"code":500}`
+				}
+			}
+			return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{ct}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode /v1/models: %v", err)
+	var auths []*auth.Auth
+	for _, u := range []string{"u1", "u2", "u3", "u4"} {
+		auths = append(auths, &auth.Auth{UID: u, AccessToken: "at-" + u, ExpiresAt: 9999999999})
 	}
-	ids := map[string]bool{}
-	for _, m := range resp.Data {
-		ids[m.ID] = true
+	h := NewHandler(Config{Pool: testPoolWith(auths...), Upstream: up, SoftCooldown: time.Minute})
+	// 开头带上测试名：会话 id 记录是进程内共用的，免得和别的测试撞上。
+	head := `{"model":"glm-5.2","messages":[{"role":"user","content":"你好 ` + t.Name() + `"}`
+	for i, body := range []string{
+		head + `]}`,
+		head + `,{"role":"assistant","content":"你好！"},{"role":"user","content":"写一首诗"}]}`,
+		head + `,{"role":"assistant","content":"你好！"},{"role":"user","content":"写一首诗"},{"role":"assistant","content":"春眠不觉晓"},{"role":"user","content":"再来一首"}]}`,
+	} {
+		mu.Lock()
+		turn = i + 1
+		mu.Unlock()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+		if rec.Code != 200 {
+			t.Fatalf("第 %d 轮：code=%d body=%s", i+1, rec.Code, rec.Body)
+		}
 	}
-	if !ids["cn:glm-5.2"] {
-		t.Errorf("visible model missing from list: ids=%v", ids)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 6 || !upstreamtest.UUIDv7.MatchString(calls[0].convID) {
+		t.Fatalf("三轮应各失败一次、换号成功一次，会话 id 是官方新会话的形状: %+v", calls)
 	}
-	if ids["cn:deepseek-v3"] {
-		t.Errorf("hidden model leaked into /v1/models: ids=%v", ids)
+	for i, c := range calls {
+		if c.convID != calls[0].convID {
+			t.Fatalf("换号后出站会话 id 应不变: %+v", calls)
+		}
+		if i%2 == 1 && c.uid == calls[i-1].uid {
+			t.Fatalf("第 %d 轮失败后应换号重试: %+v", c.turn, calls)
+		}
 	}
 }

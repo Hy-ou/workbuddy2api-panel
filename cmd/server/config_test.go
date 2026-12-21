@@ -1,12 +1,20 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 package main
 
 import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yreidev/workbuddy2api-panel/internal/livecfg"
 )
 
 func TestDefault(t *testing.T) {
@@ -48,6 +56,49 @@ func TestPanelPackageDetailLimit(t *testing.T) {
 	}
 }
 
+func TestPanelUpdateCheck(t *testing.T) {
+	// 更新检查缺省开启：键缺席时保持 true，只有显式 false 才关闭。
+	c, err := ParseConfig([]byte(`{"panel":{"package_detail_limit":5}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Panel.UpdateCheck {
+		t.Fatal("update_check should default to true")
+	}
+	off, err := ParseConfig([]byte(`{"panel":{"update_check":false}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off.Panel.UpdateCheck {
+		t.Fatal("explicit update_check=false should disable it")
+	}
+}
+
+func TestPanelUpdateChannel(t *testing.T) {
+	for raw, want := range map[string]string{
+		`{}`:                                        livecfg.UpdateChannelStable,
+		`{"panel":{"update_channel":""}}`:           livecfg.UpdateChannelStable,
+		`{"panel":{"update_channel":"stable"}}`:     livecfg.UpdateChannelStable,
+		`{"panel":{"update_channel":"prerelease"}}`: livecfg.UpdateChannelPrerelease,
+	} {
+		c, err := ParseConfig([]byte(raw))
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if c.Panel.UpdateChannel != want {
+			t.Errorf("%s: UpdateChannel=%q want %q", raw, c.Panel.UpdateChannel, want)
+		}
+	}
+	for _, raw := range []string{
+		`{"panel":{"update_channel":"beta"}}`,
+		`{"panel":{"update_channel":"Stable"}}`,
+	} {
+		if _, err := ParseConfig([]byte(raw)); err == nil {
+			t.Errorf("%s: 应拒绝非法更新通道", raw)
+		}
+	}
+}
+
 func TestLoggingDefaults(t *testing.T) {
 	c := Default()
 	if err := c.normalize(); err != nil {
@@ -74,12 +125,45 @@ func TestLoggingDefaults(t *testing.T) {
 	if off.Logging.RequestClientInfo {
 		t.Fatalf("explicit false ignored: %+v", off.Logging)
 	}
-	fallback, err := ParseConfig([]byte(`{"logging":{"request_retention_days":0,"request_archive_max_mb":0}}`))
+	// 保留天数 0 = 永久保留（不再回落 7 天），负值回落默认；容量 <=0 回落默认。
+	fallback, err := ParseConfig([]byte(`{"logging":{"request_retention_days":0,"request_archive_max_mb":0,
+		"task_log_retention_days":-1,"task_log_max_mb":0,"system_log_retention_days":-5,"system_log_max_mb":-1,
+		"usage_retention_days":-3,"credit_log_retention_days":-2,"credit_log_max_mb":0}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fallback.Logging.RequestRetentionDays != 7 || fallback.Logging.RequestArchiveMaxMB != 100 {
-		t.Fatalf("logging fallback = %+v", fallback.Logging)
+	l := fallback.Logging
+	if l.RequestRetentionDays != 0 || l.RequestArchiveMaxMB != 100 || l.TaskLogRetentionDays != 30 || l.TaskLogMaxMB != 20 ||
+		l.SystemLogRetentionDays != 30 || l.SystemLogMaxMB != 50 || l.UsageRetentionDays != 0 ||
+		l.CreditLogRetentionDays != 0 || l.CreditLogMaxMB != 20 {
+		t.Fatalf("logging fallback = %+v", l)
+	}
+}
+
+// 任务日志、系统日志、用量统计、积分获取的留存：缺省开、30 / 30 天、20 / 50 MiB、用量和积分获取永久、
+// 积分获取 20 MiB；显式值照用。
+func TestLoggingRetentionDefaults(t *testing.T) {
+	c := Default()
+	if err := c.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	l := c.Logging
+	if !l.TaskLogEnabled || l.TaskLogRetentionDays != 30 || l.TaskLogMaxMB != 20 ||
+		!l.SystemLogEnabled || l.SystemLogRetentionDays != 30 || l.SystemLogMaxMB != 50 || l.UsageRetentionDays != 0 ||
+		!l.CreditLogEnabled || l.CreditLogRetentionDays != 0 || l.CreditLogMaxMB != 20 {
+		t.Fatalf("留存缺省值不对: %+v", l)
+	}
+	set, err := ParseConfig([]byte(`{"logging":{"task_log_enabled":false,"task_log_retention_days":0,"task_log_max_mb":5,
+		"system_log_enabled":false,"system_log_retention_days":3,"system_log_max_mb":8,"usage_retention_days":90,
+		"credit_log_enabled":false,"credit_log_retention_days":365,"credit_log_max_mb":2}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l = set.Logging
+	if l.TaskLogEnabled || l.TaskLogRetentionDays != 0 || l.TaskLogMaxMB != 5 ||
+		l.SystemLogEnabled || l.SystemLogRetentionDays != 3 || l.SystemLogMaxMB != 8 || l.UsageRetentionDays != 90 ||
+		l.CreditLogEnabled || l.CreditLogRetentionDays != 365 || l.CreditLogMaxMB != 2 {
+		t.Fatalf("显式值应照用: %+v", l)
 	}
 }
 
@@ -663,6 +747,82 @@ func TestBalanceRefreshDefaults(t *testing.T) {
 	}
 }
 
+// TestLivenessDefaults 定时测活：缺省开、每 30 分钟；可改分钟数；关掉时间隔为 0；开着但分钟数 <=0 回落 30。
+func TestLivenessDefaults(t *testing.T) {
+	c := Default()
+	if err := c.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if !c.Schedule.LivenessEnabled || c.LivenessInterval != 30*time.Minute {
+		t.Errorf("缺省: enabled=%v interval=%v", c.Schedule.LivenessEnabled, c.LivenessInterval)
+	}
+	fp := filepath.Join(t.TempDir(), "c.json")
+	for body, want := range map[string]time.Duration{
+		`{"schedule":{"liveness_minutes":10}}`:       10 * time.Minute,
+		`{"schedule":{"liveness_enabled":false}}`:    0,
+		`{"schedule":{"liveness_minutes":-5}}`:       30 * time.Minute,
+		`{"schedule":{"liveness_minutes":0}}`:        30 * time.Minute,
+		`{"schedule":{"balance_refresh_minutes":1}}`: 30 * time.Minute,
+	} {
+		if err := os.WriteFile(fp, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(fp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.LivenessInterval != want {
+			t.Errorf("%s: interval=%v want %v", body, c.LivenessInterval, want)
+		}
+	}
+}
+
+// TestSchedulePacingAndKeepaliveRenewDefaults 验证定时保活提前续期窗口与后台任务节流抖动配置的默认值、0 关闭与非法值拒绝。
+func TestSchedulePacingAndKeepaliveRenewDefaults(t *testing.T) {
+	c := Default()
+	if err := c.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if c.KeepaliveRenewBeforeDur != 168*time.Hour ||
+		c.TaskSlotJitterDur != 5*time.Minute ||
+		c.TaskKindStaggerDur != 10*time.Second ||
+		c.TaskAccountDelayDur != 2*time.Second ||
+		c.TaskAccountJitterDur != 3*time.Second {
+		t.Fatalf("默认值不对: renew=%v slot=%v stagger=%v delay=%v jitter=%v",
+			c.KeepaliveRenewBeforeDur, c.TaskSlotJitterDur, c.TaskKindStaggerDur, c.TaskAccountDelayDur, c.TaskAccountJitterDur)
+	}
+
+	fp := filepath.Join(t.TempDir(), "c.json")
+	// 显式设 "0" 表示关闭对应节流/窗口；空串回落默认。
+	if err := os.WriteFile(fp, []byte(`{"schedule":{"keepalive_renew_before":"0","task_slot_jitter":"0","task_kind_stagger":"0","task_account_delay":"0","task_account_jitter":"0"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cZero, err := Load(fp)
+	if err != nil {
+		t.Fatalf("0 应合法: %v", err)
+	}
+	if cZero.KeepaliveRenewBeforeDur != 0 || cZero.TaskSlotJitterDur != 0 || cZero.TaskKindStaggerDur != 0 ||
+		cZero.TaskAccountDelayDur != 0 || cZero.TaskAccountJitterDur != 0 {
+		t.Fatalf("全 0 未生效: %+v", cZero)
+	}
+
+	for _, bad := range []string{
+		`{"schedule":{"keepalive_renew_before":"-1h"}}`,
+		`{"schedule":{"task_slot_jitter":"60m"}}`,
+		`{"schedule":{"task_slot_jitter":"-5s"}}`,
+		`{"schedule":{"task_kind_stagger":"bad"}}`,
+		`{"schedule":{"task_account_delay":"-1s"}}`,
+		`{"schedule":{"task_account_jitter":"nope"}}`,
+	} {
+		if err := os.WriteFile(fp, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(fp); err == nil {
+			t.Errorf("%s 应报错", bad)
+		}
+	}
+}
+
 // TestPromptDefaultPassthrough 默认 prompt.mode=passthrough（对齐上游：透传客户端
 // 原始 system 是更保守的缺省）；custom 由用户显式选择，此时 PromptText 为内置默认（非空）。
 func TestPromptDefaultPassthrough(t *testing.T) {
@@ -857,5 +1017,145 @@ func TestServerReadTimeout(t *testing.T) {
 	c.Server.ReadTimeout = "bogus"
 	if err := c.normalize(); err == nil {
 		t.Error("unparsable read_timeout should fail fast")
+	}
+}
+
+// TestModelRoutes 模型路由：单目标与多目标数组归一化、单 * 通配捕获校验、保留 override_catalog；空值与非法通配在加载时报错。
+func TestModelRoutes(t *testing.T) {
+	c, err := ParseConfig([]byte(`{"model_routes":[
+		{"match":" claude-* ","target":" glm-5.2","override_catalog":true},
+		{"match":"gpt-9","targets":[" cn:glm-5.2 "]},
+		{"match":"deepseek-v4.1-flash","targets":[" global:deepseek-v4.1-flash ","traecode:cn:deepseek-v4.1-flash","global:deepseek-v4.1-flash","global:deepseek-v4.1-flash-sg"],"override_catalog":true},
+		{"match":"trae:*","targets":["traecode:cn:*","cn:*","*"]}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRoutes := []livecfg.ModelRoute{
+		{Match: "claude-*", Target: "glm-5.2", OverrideCatalog: true},
+		{Match: "gpt-9", Target: "cn:glm-5.2"},
+		{Match: "deepseek-v4.1-flash", Targets: []string{"global:deepseek-v4.1-flash", "traecode:cn:deepseek-v4.1-flash", "global:deepseek-v4.1-flash-sg"}, OverrideCatalog: true},
+		{Match: "trae:*", Targets: []string{"traecode:cn:*", "cn:*", "*"}},
+	}
+	if !reflect.DeepEqual(c.ModelRoutes, wantRoutes) {
+		t.Errorf("routes=%+v want %+v", c.ModelRoutes, wantRoutes)
+	}
+	for raw, want := range map[string]string{
+		`{"model_routes":[{"match":"a","target":"b"},{"match":" ","target":"b"}]}`: "model_routes[1]",
+		`{"model_routes":[{"match":"a"}]}`:                                         "都不能为空",
+		`{"model_routes":[{"match":"a","targets":[" ",""]}]}`:                      "都不能为空",
+		`{"model_routes":[{"match":"a","target":"b","targets":["c"]}]}`:            "不能同时指定不同目标",
+		`{"model_routes":[{"match":"a","target":"glm-*"}]}`:                        "不能带 *",
+		`{"model_routes":[{"match":"*a*","target":"glm-*"}]}`:                      "不能带 *",
+		`{"model_routes":[{"match":"trae:*","target":"traecode:cn:**"}]}`:          "最多只能带一个 *",
+		`{"model_routes":[{"match":"trae:*","target":"*:glm-5.2"}]}`:               "不能用于通配渠道前缀",
+		`{"model_routes":[{"match":"a","target":"global:"}]}`:                      "渠道前缀后缺少模型名",
+		`{"model_routes":[{"match":"a","target":"GLOBAL:"}]}`:                      "渠道前缀后缺少模型名",
+		`{"model_routes":[{"match":"TraeCode:CN:","target":"glm-5.2"}]}`:           "渠道前缀后缺少模型名",
+		`{"model_routes":[{"match":"a b","target":"glm-5.2"}]}`:                    "不能有空白字符",
+		`{"model_routes":[{"match":"a","targets":["glm 5.2"]}]}`:                   "不能有空白字符",
+	} {
+		if _, err := ParseConfig([]byte(raw)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err=%v want %q", raw, err, want)
+		}
+	}
+}
+
+// TestModelsBlocked 渠道级模型屏蔽配置：规整渠道前缀与大小写去重；裸名、未知渠道或含空白字符在加载时报错。
+func TestModelsBlocked(t *testing.T) {
+	c, err := ParseConfig([]byte(`{"models":{"blocked":[" cn:GLM-* ","workbuddy:global:GPT-5.5","traework:cn:claude-*","workbuddy:cn:glm-*"," "]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"cn:GLM-*", "global:GPT-5.5", "traework:cn:claude-*"}
+	if !reflect.DeepEqual(c.Models.Blocked, want) {
+		t.Fatalf("Models.Blocked=%v want %v", c.Models.Blocked, want)
+	}
+	for raw, wantErr := range map[string]string{
+		`{"models":{"blocked":["glm-5.2"]}}`:    "必须带渠道前缀",
+		`{"models":{"blocked":["unknown:x"]}}`:  "必须带渠道前缀",
+		`{"models":{"blocked":["cn:"]}}`:        "必须带渠道前缀",
+		`{"models":{"blocked":["cn:glm 5.2"]}}`: "不能有空白字符",
+	} {
+		if _, err := ParseConfig([]byte(raw)); err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("%s: err=%v want %q", raw, err, wantErr)
+		}
+	}
+}
+
+// TestDNSServers dns_servers：去空白与空项，IP、IP:端口、IPv6 都认；写域名或端口不对在加载时报错；
+// WB2A_DNS 逗号分隔覆盖。
+func TestDNSServers(t *testing.T) {
+	c, err := ParseConfig([]byte(`{"dns_servers":[" 223.5.5.5 ","","119.29.29.29:5353","2400:3200::1","[::1]:53"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"223.5.5.5", "119.29.29.29:5353", "2400:3200::1", "[::1]:53"}; !reflect.DeepEqual(c.DNSServers, want) {
+		t.Errorf("DNSServers=%v want %v", c.DNSServers, want)
+	}
+	for raw, want := range map[string]string{
+		`{"dns_servers":["dns.example.com"]}`: "不是 IP",
+		`{"dns_servers":["1.2.3.4:0"]}`:       "端口不对",
+		`{"dns_servers":["1.2.3.4:dns"]}`:     "端口不对",
+	} {
+		if _, err := ParseConfig([]byte(raw)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err=%v want %q", raw, err, want)
+		}
+	}
+	t.Setenv("WB2A_DNS", "223.5.5.5, 119.29.29.29")
+	c, err = Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"223.5.5.5", "119.29.29.29"}; !reflect.DeepEqual(c.DNSServers, want) {
+		t.Errorf("WB2A_DNS 覆盖后 DNSServers=%v want %v", c.DNSServers, want)
+	}
+	if !slices.Contains(restartRequiredFields(c), "dns_servers") {
+		t.Error("配了 dns_servers 时应列为需重启")
+	}
+}
+
+// TestCrossRealmModes pool.cross_realm 三档：老布尔 true 读成合池、false 和 null 读成关，没写也是关；
+// 字符串只认三档，别的值和别的类型加载时报错。
+func TestCrossRealmModes(t *testing.T) {
+	for raw, want := range map[string]crossRealmMode{
+		`{}`:                                  livecfg.CrossRealmOff,
+		`{"pool":{"cross_realm":true}}`:       livecfg.CrossRealmMerge,
+		`{"pool":{"cross_realm":false}}`:      livecfg.CrossRealmOff,
+		`{"pool":{"cross_realm":null}}`:       livecfg.CrossRealmOff,
+		`{"pool":{"cross_realm":""}}`:         livecfg.CrossRealmOff,
+		`{"pool":{"cross_realm":"off"}}`:      livecfg.CrossRealmOff,
+		`{"pool":{"cross_realm":"merge"}}`:    livecfg.CrossRealmMerge,
+		`{"pool":{"cross_realm":"cn_first"}}`: livecfg.CrossRealmCNFirst,
+	} {
+		c, err := ParseConfig([]byte(raw))
+		if err != nil {
+			t.Errorf("%s: %v", raw, err)
+			continue
+		}
+		if c.Pool.CrossRealm != want {
+			t.Errorf("%s: CrossRealm=%q want %q", raw, c.Pool.CrossRealm, want)
+		}
+	}
+	for raw, want := range map[string]string{
+		`{"pool":{"cross_realm":"on"}}`:    `不认 "on"`,
+		`{"pool":{"cross_realm":"Merge"}}`: `不认 "Merge"`,
+		`{"pool":{"cross_realm":1}}`:       "不认 1",
+	} {
+		if _, err := ParseConfig([]byte(raw)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err=%v want %q", raw, err, want)
+		}
+	}
+	// 面板读到的是规范化后的值：老配置 true 显示成 "merge"。
+	c, err := ParseConfig([]byte(`{"pool":{"cross_realm":true}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(c.Pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"cross_realm":"merge"`) {
+		t.Errorf("序列化结果=%s，应含 \"cross_realm\":\"merge\"", b)
 	}
 }

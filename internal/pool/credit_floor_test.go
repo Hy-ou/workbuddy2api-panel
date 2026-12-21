@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 // 积分保底（credit floor）：账号余额低于 floor 时，对实测收费模型（tier 2）
 // 不再参与选号——防止收费请求把余额打穿、连免费模型都 402 冷却到次日签到。
 // tier 0（免费）与 tier 1（无观测）不受影响：保底保的是「还有余额可用」，
@@ -8,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
 )
 
 // TestCreditFloorBlocksPaidBelowFloor 触底号被拦在 tier 2 之外：
@@ -383,5 +387,48 @@ func TestCreditFloorStickyBlockedByCatalogRate(t *testing.T) {
 	p.SetCredits("poor", 500, 0)
 	if a := p.PickByUIDForModel("poor", "kimi-k3-1"); a == nil {
 		t.Fatal("回血越过 floor 后粘性号应恢复可选，got nil")
+	}
+}
+
+// TestCreditFloorCrossRealmUsesAccountRealmRate 跨域合池选号（realm 为空）时，保底按账号自己所在域的
+// 目录倍率判收费：同名模型国内版收费、国际版免费，两号都触底 → 只能选国际版号；反过来只能选国内版号。
+// 随机源恒取 0（必选积分最高者），并让「本该被拦的号」积分更高：倍率查错域时会选到它，测试即失败。
+func TestCreditFloorCrossRealmUsesAccountRealmRate(t *testing.T) {
+	withNoPickGap(t)
+	cases := []struct {
+		name     string
+		cnRate   string
+		glRate   string
+		cnCredit int64
+		glCredit int64
+		want     string
+	}{
+		{"国内版收费、国际版免费", "1.00", "0.00", 50, 30, "g"},
+		{"国内版免费、国际版收费", "0.00", "1.00", 30, 50, "c"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := New("")
+			p.SetCostExploreInterval(0)
+			p.SetRandomSource(func(n int64) int64 { return 0 })
+			p.SetCreditFloor(100)
+			p.SetModelRateOf(rates(map[string]map[string]string{
+				"cn":     {"m": tc.cnRate},
+				"global": {"m": tc.glRate},
+			}))
+			c := &auth.Auth{UID: "c"}
+			auth.BackfillRealmFor(c, "cn")
+			g := &auth.Auth{UID: "g"}
+			auth.BackfillRealmFor(g, "global")
+			p.Add(c)
+			p.Add(g)
+			p.SetCredits("c", tc.cnCredit, 0)
+			p.SetCredits("g", tc.glCredit, 0)
+
+			a := p.PickExcludingForRealm(nil, "m", "")
+			if a == nil || a.UID != tc.want {
+				t.Fatalf("got %v want %s", a, tc.want)
+			}
+		})
 	}
 }

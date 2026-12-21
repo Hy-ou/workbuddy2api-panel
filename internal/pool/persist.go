@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 // 持久化：本地 state.json 落盘/加载、Redis 快照镜像（StoreSnapshotter）、
 // 后台 flusher、择新恢复（RestoreFromSnapshot）。
 package pool
@@ -7,9 +11,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/usage"
 )
 
 var flushInterval = 5 * time.Second
@@ -126,8 +132,8 @@ func (p *Pool) load() {
 	if json.Unmarshal(raw, &sf) != nil {
 		return
 	}
+	p.groups = sf.Groups
 	p.applyAccountsLocked(sf.Accounts)
-	p.restoreSchedulingLocked(sf.Scheduling)
 }
 
 // applyAccountsLocked 用持久化账号状态覆盖/插入 byUID（placeholder 凭证，Add 时换全）。
@@ -141,6 +147,12 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		if int64(s.ErrCount) > errTotal {
 			errTotal = int64(s.ErrCount)
 		}
+		var liveness *LivenessResult
+		if s.Liveness != nil {
+			lv := *s.Liveness
+			lv.Credit = usage.NormalizeCredit(lv.Credit)
+			liveness = &lv
+		}
 		e := &entry{
 			a:                        &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
 			credits:                  s.Credits,
@@ -150,6 +162,11 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			creditsEarliestRemaining: s.CreditsEarliestRemaining,
 			disabled:                 s.Disabled,
 			paused:                   s.Paused,
+			note:                     s.Note,
+			liveness:                 liveness,
+			blockedModels:            s.BlockedModels,
+			groups:                   s.Groups,
+			priority:                 s.Priority,
 			reason:                   s.Reason,
 			until:                    s.Until,
 			coolKind:                 s.CoolKind,
@@ -177,13 +194,6 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			e.creditsEarliestExpiry = time.Time{}
 			e.creditsEarliestRemaining = 0
 		}
-		// 按日到期批次：惰性剔除已过期/零剩余条目；有批次时以批次为准同步最早批次，
-		// 保证重启后首页快照与「检查」仍同口径。
-		e.expiryBuckets = sanitizeExpiryBuckets(s.CreditsExpiryBuckets, now)
-		if len(e.expiryBuckets) > 0 {
-			e.creditsEarliestExpiry = e.expiryBuckets[0].ExpireAt
-			e.creditsEarliestRemaining = e.expiryBuckets[0].Remain
-		}
 		// 熔断器持久化恢复：breakerUntil 未过期才恢复（过期不复活），retryCount 仅在
 		// 熔断仍有效时保留（否则归零，不保留无用退避指数）。
 		if s.BreakerUntil != nil && now.Before(*s.BreakerUntil) {
@@ -197,6 +207,13 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		// 模型级独立冷却（6004 重置墙钟 / 11102 负缓存）：惰性过滤已过期条目。
 		if len(s.ModelCooldowns) > 0 {
 			for m, mc := range s.ModelCooldowns {
+				if strings.HasPrefix(mc.Reason, "11158") {
+					// 1.12.0 及以前 11158 也按到期避让记在这里，迁到不接的模型名单（一直屏蔽）。
+					if e.refusedBy(m) == nil {
+						e.blockedModels = append(e.blockedModels, BlockedModel{Model: m, Auto: true, Reason: mc.Reason, At: now})
+					}
+					continue
+				}
 				if mc.Until.IsZero() || !now.Before(mc.Until) {
 					continue
 				}
@@ -216,7 +233,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 				if e.modelCost == nil {
 					e.modelCost = map[string]modelCostEntry{}
 				}
-				e.modelCost[m] = modelCostEntry{CostPer1k: mc.CostPer1k, LastSeen: mc.LastSeen, Samples: mc.Samples}
+				e.modelCost[m] = modelCostEntry(mc)
 			}
 		}
 		p.byUID[uid] = e
@@ -234,8 +251,8 @@ func (p *Pool) adoptSnapshot(s snapshot) {
 }
 func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.byUID = map[string]*entry{}
+	p.groups = s.Groups
 	p.applyAccountsLocked(s.Accounts)
-	p.restoreSchedulingLocked(s.Scheduling)
 }
 func (p *Pool) saveLocked() {
 	if p.stateFp == "" {
@@ -290,13 +307,18 @@ func (p *Pool) notePersistFail(err error) {
 // stateOverviewLocked 收集当前内存状态为 stateFile（供落盘 + 快照镜像复用）。调用方必须已持 p.mu。
 func (p *Pool) stateOverviewLocked() stateFile {
 	now := time.Now()
-	sf := stateFile{Accounts: map[string]stateAccount{}, Scheduling: p.scheduling}
+	sf := stateFile{Accounts: map[string]stateAccount{}, Groups: p.groups}
 	for uid, e := range p.byUID {
 		s := stateAccount{
 			Credits:                  e.credits,
 			CreditsTotal:             e.creditsTotal,
 			Disabled:                 e.disabled,
 			Paused:                   e.paused,
+			Note:                     e.note,
+			Liveness:                 e.liveness,
+			BlockedModels:            e.blockedModels,
+			Groups:                   e.groups,
+			Priority:                 e.priority,
 			Reason:                   e.reason,
 			Until:                    e.until,
 			CoolKind:                 e.coolKind,
@@ -312,7 +334,6 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			CreditsExpiring:          e.creditsExpiring,
 			CreditsEarliestExpiry:    e.creditsEarliestExpiry,
 			CreditsEarliestRemaining: e.creditsEarliestRemaining,
-			CreditsExpiryBuckets:     append([]ExpiryBucket(nil), e.expiryBuckets...),
 		}
 		// 熔断截止：仅未过期才落盘（指针 nil 才能被 omitempty 真省略）。
 		if !e.breakerUntil.IsZero() && now.Before(e.breakerUntil) {
@@ -346,7 +367,7 @@ func (p *Pool) stateOverviewLocked() stateFile {
 				if s.ModelCosts == nil {
 					s.ModelCosts = map[string]stateModelCost{}
 				}
-				s.ModelCosts[m] = stateModelCost{CostPer1k: mc.CostPer1k, LastSeen: mc.LastSeen, Samples: mc.Samples}
+				s.ModelCosts[m] = stateModelCost(mc)
 			}
 		}
 		sf.Accounts[uid] = s

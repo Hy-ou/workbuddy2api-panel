@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 package auth
 
 import (
@@ -28,6 +32,29 @@ func TestParseFlat(t *testing.T) {
 	sa, err := Parse(raw)
 	if err != nil || sa.UID != "u2" || sa.AccessToken != "at" {
 		t.Fatalf("flat: %+v %v", sa, err)
+	}
+}
+
+// 官方客户端存的到期时间是毫秒，读进来要换成秒；网关自己写的秒原样保留，两种形态都一样。
+func TestParseExpiresAtMillis(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want int64
+	}{
+		{"嵌套形毫秒", `{"auth":{"accessToken":"at","expiresAt":1753600000123},"account":{"uid":"u1"}}`, 1753600000},
+		{"嵌套形秒", `{"auth":{"accessToken":"at","expiresAt":1753600000},"account":{"uid":"u1"}}`, 1753600000},
+		{"扁平形毫秒", `{"accessToken":"at","expiresAt":1753600000999,"uid":"u2"}`, 1753600000},
+		{"扁平形秒", `{"accessToken":"at","expiresAt":1753600000,"uid":"u2"}`, 1753600000},
+		{"没有到期时间", `{"accessToken":"at","uid":"u2"}`, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := Parse([]byte(tc.raw))
+			if err != nil || a.ExpiresAt != tc.want {
+				t.Fatalf("ExpiresAt=%v err=%v，想要 %d", a, err, tc.want)
+			}
+		})
 	}
 }
 
@@ -137,94 +164,6 @@ func TestSaveAtomicPreservesDeviceToken(t *testing.T) {
 	}
 	if b.DeviceToken != "persisted-tok" {
 		t.Errorf("roundtrip DeviceToken = %q want %q", b.DeviceToken, "persisted-tok")
-	}
-}
-
-// TestExportJSON 导出格式必须与磁盘 auth 文件同构且可被 Parse 原样读回：
-// 面板「一键导出」的 JSON 就是一份可放回 auths/ 的凭证文件。
-func TestExportJSON(t *testing.T) {
-	a := &Auth{
-		AccessToken:  "at-secret",
-		RefreshToken: "rt-secret",
-		ExpiresAt:    1753600000,
-		Domain:       "www.codebuddy.cn",
-		realm:        "cn",
-		UID:          "u1",
-		EnterpriseID: "ent-1",
-		Nickname:     "nick",
-		DeviceToken:  "device-secret",
-	}
-	raw, err := a.ExportJSON()
-	if err != nil {
-		t.Fatalf("export: %v", err)
-	}
-	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
-		t.Fatalf("export should end with newline: %q", raw)
-	}
-	b, err := Parse(raw)
-	if err != nil {
-		t.Fatalf("reparse exported json: %v", err)
-	}
-	if b.AccessToken != a.AccessToken || b.RefreshToken != a.RefreshToken ||
-		b.ExpiresAt != a.ExpiresAt || b.Domain != a.Domain {
-		t.Errorf("auth roundtrip mismatch: %+v", b)
-	}
-	if b.UID != a.UID || b.EnterpriseID != a.EnterpriseID || b.Nickname != a.Nickname {
-		t.Errorf("account roundtrip mismatch: %+v", b)
-	}
-	if b.RealmStored() != "cn" {
-		t.Errorf("realm = %q want cn", b.RealmStored())
-	}
-	if b.DeviceToken != "device-secret" {
-		t.Errorf("device_token = %q want device-secret", b.DeviceToken)
-	}
-	// 导出不应依赖 FilePath（池内账号即使来源文件被移动也仍可备份）。
-	if a.FilePath != "" {
-		t.Errorf("test auth should have empty FilePath, got %q", a.FilePath)
-	}
-}
-
-// TestExportDocument 批量导出使用文档快照：字段与 ExportJSON 同源，空 token 报错。
-func TestExportDocument(t *testing.T) {
-	a := &Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 1, UID: "u1", Nickname: "n"}
-	doc, err := a.ExportDocument()
-	if err != nil {
-		t.Fatalf("export document: %v", err)
-	}
-	authDoc, ok := doc["auth"].(map[string]any)
-	if !ok {
-		t.Fatalf("auth doc type = %T", doc["auth"])
-	}
-	if authDoc["accessToken"] != "at" || authDoc["refreshToken"] != "rt" {
-		t.Errorf("auth fields = %+v", authDoc)
-	}
-	acctDoc, ok := doc["account"].(map[string]any)
-	if !ok || acctDoc["uid"] != "u1" {
-		t.Errorf("account fields = %+v", doc["account"])
-	}
-	if _, err := (&Auth{UID: "u2"}).ExportDocument(); err == nil {
-		t.Fatal("want error for empty accessToken")
-	}
-}
-
-// TestExportJSONOmitsEmptyDeviceToken 无设备 token 时不引入空 device_token 键，
-// 与 SaveAtomic 的落盘形状保持一致。
-func TestExportJSONOmitsEmptyDeviceToken(t *testing.T) {
-	a := &Auth{AccessToken: "at", UID: "u1"}
-	raw, err := a.ExportJSON()
-	if err != nil {
-		t.Fatalf("export: %v", err)
-	}
-	if strings.Contains(string(raw), "device_token") {
-		t.Errorf("empty device token must be omitted, got: %s", raw)
-	}
-}
-
-// TestExportJSONRefusesEmptyAccessToken 空凭证导出必须报错，避免下载一个无法使用的文件。
-func TestExportJSONRefusesEmptyAccessToken(t *testing.T) {
-	a := &Auth{UID: "u1"}
-	if _, err := a.ExportJSON(); err == nil {
-		t.Fatal("want error for empty accessToken")
 	}
 }
 

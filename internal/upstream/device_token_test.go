@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 // device_token_test.go X-Device-Token 注入 + 文件兜底读取单测。
 package upstream
 
@@ -11,10 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
 )
 
-// TestDeviceTokenInjected_WhenSet auth.Auth.DeviceToken 非空时 chat/billing 请求均注入。
+// TestDeviceTokenInjected_WhenSet auth.Auth.DeviceToken 非空时签到与对话请求都带（对话对齐官方
+// 后台服务每次提问前加的 X-Device-Token）；积分与小程序（网页在 web-view 里的形状）请求不带。
 func TestDeviceTokenInjected_WhenSet(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1", DeviceToken: "tok-from-auth"}
 	// 用 server 端验证而非 RoundTripper 捕获：更贴近真实注入路径。
@@ -22,9 +27,15 @@ func TestDeviceTokenInjected_WhenSet(t *testing.T) {
 		name     string
 		apply    func(c *Client, req *http.Request)
 		wantPath string
+		want     string
 	}{
-		{"chat", func(c *Client, req *http.Request) { c.ChatHeaders(req, a, "", ChatMeta{}) }, "/v2/chat/completions"},
-		{"billing", func(c *Client, req *http.Request) { c.BillingHeaders(req, a) }, "/v2/report"},
+		{"chat", func(c *Client, req *http.Request) { c.ChatHeaders(req, a, "", ChatMeta{}) }, "/v2/chat/completions", "tok-from-auth"},
+		{"billing", func(c *Client, req *http.Request) { c.BillingHeaders(req, a) }, "/v2/report", ""},
+		{"checkin", func(c *Client, req *http.Request) {
+			c.BillingHeaders(req, a)
+			c.withDeviceToken(a)(req)
+		}, "/v2/billing/meter/checkin", "tok-from-auth"},
+		{"miniprogram", func(c *Client, req *http.Request) { c.webMPHeaders(req, a) }, "/v2/growth", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got string
@@ -47,14 +58,14 @@ func TestDeviceTokenInjected_WhenSet(t *testing.T) {
 				t.Fatalf("do: %v", err)
 			}
 			resp.Body.Close()
-			if got != "tok-from-auth" {
-				t.Errorf("X-Device-Token = %q want %q", got, "tok-from-auth")
+			if got != tc.want {
+				t.Errorf("X-Device-Token = %q want %q", got, tc.want)
 			}
 		})
 	}
 }
 
-// TestDeviceTokenNotInjected_WhenEmpty 所有来源皆空时不注入该头。
+// TestDeviceTokenNotInjected_WhenEmpty 所有来源皆空时签到请求也不注入该头。
 func TestDeviceTokenNotInjected_WhenEmpty(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"} // DeviceToken 空
 	var got string
@@ -71,8 +82,9 @@ func TestDeviceTokenNotInjected_WhenEmpty(t *testing.T) {
 		BillingBaseCN: srv.URL,
 		// DeviceToken / DeviceTokenFile 皆空
 	}
-	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v2/chat/completions", nil)
-	c.ChatHeaders(req, a, "", ChatMeta{})
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v2/billing/meter/checkin", nil)
+	c.BillingHeaders(req, a)
+	c.withDeviceToken(a)(req)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		t.Fatalf("do: %v", err)
@@ -123,8 +135,8 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 				DeviceToken:     tc.cfg,
 				DeviceTokenFile: fp,
 			}
-			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v2/chat/completions", nil)
-			c.ChatHeaders(req, a, "", ChatMeta{})
+			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v2/billing/meter/checkin", nil)
+			c.withDeviceToken(a)(req)
 			resp, err := c.HTTP.Do(req)
 			if err != nil {
 				t.Fatalf("do: %v", err)

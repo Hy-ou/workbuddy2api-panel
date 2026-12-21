@@ -8,16 +8,25 @@
     "read_timeout": "300s"
   },
   "panel": {
-    "package_detail_limit": 5
+    "package_detail_limit": 5,
+    "update_check": true,
+    "update_channel": "stable"
   },
   "logging": {
     "request_archive_enabled": true,
     "request_retention_days": 7,
     "request_archive_max_mb": 100,
     "request_client_info": true,
-    "content_block_dump_enabled": true,
-    "content_block_dump_max_mb": 8,
-    "content_block_dump_keep": 20
+    "task_log_enabled": true,
+    "task_log_retention_days": 30,
+    "task_log_max_mb": 20,
+    "system_log_enabled": true,
+    "system_log_retention_days": 30,
+    "system_log_max_mb": 50,
+    "usage_retention_days": 0,
+    "credit_log_enabled": true,
+    "credit_log_retention_days": 0,
+    "credit_log_max_mb": 20
   },
   "cooldown": {
     "soft_rate": "600s",
@@ -38,15 +47,19 @@
     "blackcat_enabled": true,
     "balance_refresh_enabled": true,
     "balance_refresh_minutes": 5,
+    "liveness_enabled": true,
+    "liveness_minutes": 30,
+    "keepalive_renew_before": "168h",
+    "task_slot_jitter": "5m",
+    "task_kind_stagger": "10s",
+    "task_account_delay": "2s",
+    "task_account_jitter": "3s",
     "include_disabled_in_tasks": false
   },
   "global": {
     "enabled": true,
     "chat_base": "",
     "billing_base": ""
-  },
-  "cn": {
-    "chat_base": ""
   },
   "upstream": {
     "timeout_seconds": 120,
@@ -58,14 +71,12 @@
     "client_name": "",
     "device_token": "",
     "device_token_file": "",
-    "passthrough_ip": false
+    "passthrough_ip": false,
+    "model_optimization": false,
+    "tls_fingerprint": true
   },
   "features": {
     "sanitize_blacklist_fingerprints": true
-  },
-  "models": {
-    "_comment": "hidden: 不对外暴露的模型黑名单。裸名=两域都藏；\"cn:xxx\"/\"global:xxx\"=只藏该域。/v1/models 列表过滤 + chat 点名拒绝，面板保存后热生效。",
-    "hidden": []
   },
   "prompt": {
     "mode": "passthrough",
@@ -76,16 +87,13 @@
     "token": ""
   },
   "pool": {
-    "strategy": {
-      "domestic": "weighted_random",
-      "international": "weighted_random"
-    },
-    "account_order": {
-      "domestic": [],
-      "international": []
-    },
     "max_in_flight": 3,
     "max_in_flight_global": 2,
+    "in_flight_wait": "30s",
+    "max_rpm": 0,
+    "max_rpm_global": 0,
+    "max_tpm": 0,
+    "max_tpm_global": 0,
     "breaker_threshold": 3,
     "breaker_cooldown": "30m",
     "breaker_cooldown_max": "6h",
@@ -98,11 +106,19 @@
     "expiring_soon": "168h",
     "cost_explore_interval": "30m",
     "credit_floor": 100,
-    "cross_domain_fallback": false
+    "cross_realm": "off",
+    "restriction_wave_threshold": 2,
+    "restriction_wave_window": "15m",
+    "restriction_wave_pause": "30m"
   },
   "session_sticky": {
     "enabled": true,
     "ttl": "30m",
     "gc_interval": "5m"
+  },
+  "model_routes": [],
+  "models": {
+    "hidden": [],
+    "blocked": []
   }
 }

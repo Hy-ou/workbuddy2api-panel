@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 package panel
 
 import (
@@ -17,9 +21,11 @@ func TestSecurityHeadersOnAllPanelResponses(t *testing.T) {
 	p := newTestPanel()
 	paths := []struct{ method, path string }{
 		{"GET", "/panel/"},
-		{"GET", "/panel/app.js"},
-		{"GET", "/panel/api/overview"}, // 401（未提供 key）
-		{"POST", "/panel/api/config"},  // 401
+		{"GET", "/panel/theme-init.js"},
+		{"GET", "/panel/assets/nonexistent.js"}, // 404
+		{"GET", "/panel/api/overview"},          // 401（未提供 key）
+		{"POST", "/panel/api/config"},           // 401
+		{"POST", "/panel/api/version/channel"},  // 401
 		{"GET", "/panel/api/nonexistent"},
 	}
 	for _, c := range paths {
@@ -63,35 +69,15 @@ func TestCSPDisallowsInlineScriptAndFraming(t *testing.T) {
 	}
 }
 
-// 页面必须引用外部脚本（内联脚本会被上面的 CSP 拦掉，页面将完全不可用）。
-func TestIndexReferencesExternalScript(t *testing.T) {
+// 资源路由只认 assets/ 下的真实文件：不存在的和路径穿越都 404。
+func TestAssetNotFound(t *testing.T) {
 	p := newTestPanel()
-	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
-	body := rec.Body.String()
-
-	if !strings.Contains(body, `<script src="app.js"></script>`) {
-		t.Error("index.html must load app.js externally (inline script is blocked by CSP)")
-	}
-	// 反例保护：出现内联 <script>...</script> 内容块即为回归
-	if strings.Contains(body, "<script>\n") || strings.Contains(body, "<script> ") {
-		t.Error("index.html still contains an inline <script> block; CSP would block it")
-	}
-}
-
-// app.js 必须能作为同源脚本取到且类型正确（否则页面白屏）。
-func TestAppScriptServed(t *testing.T) {
-	p := newTestPanel()
-	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/app.js", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("code=%d want 200", rec.Code)
-	}
-	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
-		t.Errorf("Content-Type=%q want javascript", ct)
-	}
-	if !strings.Contains(rec.Body.String(), "'use strict'") {
-		t.Error("app.js body looks wrong")
+	for _, u := range []string{"/panel/assets/nope.js", "/panel/assets/..%2findex.html", "/panel/app.js"} {
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, httptest.NewRequest("GET", u, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s: code=%d want 404", u, rec.Code)
+		}
 	}
 }
 

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 package httpauth
 
 import (
@@ -47,6 +51,39 @@ func TestVerifyBearer(t *testing.T) {
 func TestVerifyBearerWithoutHeaderStillCompares(t *testing.T) {
 	if VerifyBearer(req(""), "any-key") {
 		t.Error("missing header must not pass")
+	}
+}
+
+func TestToken(t *testing.T) {
+	cases := []struct {
+		name          string
+		xAPIKey       bool
+		authz, apiKey string
+		want          string
+	}{
+		{"Bearer", false, "Bearer sk-abc", "", "sk-abc"},
+		{"不认 x-api-key 时忽略它", false, "", "sk-abc", ""},
+		{"认 x-api-key", true, "", "sk-abc", "sk-abc"},
+		{"两个头都带时只看 Authorization", true, "Bearer sk-a", "sk-b", "sk-a"},
+		{"Authorization 不是 Bearer", true, "Basic xxx", "sk-b", ""},
+		{"都不带", true, "", "", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := req(c.authz)
+			if c.apiKey != "" {
+				r.Header.Set("X-Api-Key", c.apiKey)
+			}
+			if got := Token(r, c.xAPIKey); got != c.want {
+				t.Errorf("Token(authz=%q, x-api-key=%q, %v) = %q, want %q", c.authz, c.apiKey, c.xAPIKey, got, c.want)
+			}
+		})
+	}
+}
+
+func TestEqual(t *testing.T) {
+	if !Equal("sk-abc", "sk-abc") || Equal("sk-abc", "sk-abcd") || Equal("", "sk-abc") {
+		t.Error("Equal 结果不对")
 	}
 }
 

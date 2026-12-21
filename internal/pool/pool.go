@@ -1,19 +1,26 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 // Pool 账号池核心：结构定义、构造（New/Set* 注入）、在途租约（Acquire/Release）
 // 与账号增删（Add/SyncToDir/upsertLocked）。选号/冷却/状态/持久化见同包其他文件。
 package pool
 
 import (
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
 )
 
 type Pool struct {
-	mu      sync.RWMutex
-	byUID   map[string]*entry
+	mu    sync.RWMutex
+	byUID map[string]*entry
+	// groups 账号分组（见 groups.go），随状态文件持久化。
+	groups  []Group
 	stateFp string
 	dirty   atomic.Bool // 内存有变更待落盘
 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
@@ -46,29 +53,54 @@ type Pool struct {
 	// 账号 credits < floor 时不再参与选号——防止收费请求把余额打穿、连免费模型都
 	// 402 冷却到次日签到。签到回血（SetCreditsDetailed）越过 floor 即自动恢复。
 	// 全池触底且无免费模型可接时选号返回 nil（硬语义：宁 503 不打穿）。
-	// 收费与否的判据见 floorBlockedForModel：本地实测台账优先，缺失时用上游目录
+	// 收费与否的判据见 floorBlockedForRealmModel：本地实测台账优先，缺失时用上游目录
 	// 倍率（modelRateOf 注入）兜底，避免「无观测的高价新模型」绕过保底。
 	creditFloor int64
 	// modelRateOf 按 (realm, 模型) 查上游目录积分倍率（"0.79" / "" = 未知）。
 	// 由 main 用 upstream.Client.ModelRate 注入——pool 不依赖 upstream 包（避免
 	// 循环依赖与分层破坏），nil 时倍率兜底不生效（退化为仅本地台账判定）。
-	// 仅在持 p.mu 时由 floorBlockedForModel 调用；回调不得反向调用 Pool 方法。
+	// 仅在持 p.mu 时由 floorBlockedForRealmModel 调用；回调不得反向调用 Pool 方法。
 	modelRateOf func(realm, model string) string
+	// modelServes 按模型目录判断某个号能不能接某个模型（企业号各有自己的目录，企业专属
+	// 模型不派给个人号）。由 main 用 upstream.Client.ServesModel 注入；nil = 不按目录过滤。
+	// 仅在持 p.mu 时调用；回调不得反向调用 Pool 方法。
+	modelServes func(uid, realm string, enterprise bool, model string) bool
+	// channelBlocked 按渠道判断某个原生模型是否被全局屏蔽（models.blocked，经 livecfg 无锁读取）。
+	// 仅在持 p.mu 时调用；回调不得反向调用 Pool 方法。
+	channelBlocked func(target, model string) bool
 	// 加权路由的闲置补偿调优（SetWeights 注入；默认值见 defaultIdle*）。
 	idleWeightPerHour float64
 	idleWeightMax     float64
 	// preferExpiring 最早到期优先路由开关（默认 true）。开启且快过期窗口内存在有效
 	// 批次时，选号在成本层内先按最早到期排序；关闭后只使用普通加权路由。
 	preferExpiring bool
-	// crossDomainFallback 裸模型名跨域回退开关（默认 false = 零回归，issue #135）。
-	// 仅由选号调用方（server handler）读取：开启后，未带 realm 前缀的请求在首选域
-	// 选不到可用号时改用另一域再选一次；显式 cn:/global: 前缀不受影响。
-	crossDomainFallback bool
 	// maxInFlight 单账号最大在途请求数；0 = 不限（租约关闭）。
 	maxInFlight int
 	// maxInFlightGlobal global 域单账号在途上限分档（WAF 403 修复 P1-1：global 域
 	// WAF 风控更紧，压低并发）；0 = 未设置，回落 maxInFlight（不分档，零回归）。
 	maxInFlightGlobal int
+	// maxRPM / maxRPMGlobal 国内版、国际版单号每分钟请求数上限；0 = 不限（见 rpm.go）。
+	maxRPM       int
+	maxRPMGlobal int
+	// maxTPM / maxTPMGlobal 国内版、国际版单号每分钟 Token 数上限；0 = 不限（见 tpm.go）。
+	maxTPM       int64
+	maxTPMGlobal int64
+	// inFlightWait 能接请求的号在途都满时，请求最多等多久空位（SetInFlightWait 注入；默认
+	// defaultInFlightWait 30s，0 = 不等）。见 slotwait.go。
+	inFlightWait time.Duration
+	// slotMu / slotFreed 放出在途名额的通知（见 SlotFreed）；slotFreed 为 nil = 没人在等。
+	slotMu    sync.Mutex
+	slotFreed chan struct{}
+	// waveThreshold / waveWindow / wavePause 风控波熔断参数（SetRestrictionWave 注入；
+	// 默认值见 defaultRestrictionWave*，threshold 0 = 关闭）。waveHits 是各域窗口内
+	// 被 11140 限制的记录，运行态，不持久化（重启后从零记起）。
+	waveThreshold int
+	waveWindow    time.Duration
+	wavePause     time.Duration
+	waveHits      map[string][]restrictionHit
+	// exitKey 号的出口（SetExitKey，代理池装上）：风控波按出口分两层；nil 照旧整域暂停。调用时持着
+	// p.mu，它只取代理池自己的锁，不回调号池。
+	exitKey func(uid string) (key, label string)
 	// randInt64N 仅供测试注入确定性随机源；nil 时用 math/rand/v2 全局源。
 	// 生产代码不应设置此字段。
 	randInt64N func(n int64) int64
@@ -78,10 +110,7 @@ type Pool struct {
 	// pickSeq 单调递增的选号序号：每次 pick 选中账号时自增并记到 entry.usedSeq，
 	// 为 LRU 兜底/防惊群提供与 time.Now() 精度无关的严格全序（Windows ~0.5ms 精度下
 	// lastUsed 墙钟会全等）。仅 pick 写锁路径读写，无需 atomic。
-	pickSeq      uint64
-	strategies   RegionStrategies
-	accountOrder RegionAccountOrder
-	scheduling   map[string]scheduleCursor
+	pickSeq uint64
 	// stopCh 关闭信号：Close 关闭它使 startFlusher 的后台 goroutine 退出。
 	// nil = 未启动 flusher（stateFp 为空时 New 不起 flusher）。
 	stopCh chan struct{}
@@ -93,7 +122,6 @@ type Pool struct {
 func New(stateFp string) *Pool {
 	p := &Pool{
 		byUID:              map[string]*entry{},
-		scheduling:         map[string]scheduleCursor{},
 		stateFp:            stateFp,
 		breakerThreshold:   defaultBreakerThreshold,
 		breakerCooldown:    defaultBreakerCooldown,
@@ -108,6 +136,10 @@ func New(stateFp string) *Pool {
 		// config 显式 "0" 关停（SetCostExploreInterval(0)）。
 		costExploreInterval: defaultCostExploreInterval,
 		exploreLast:         map[string]time.Time{},
+		inFlightWait:        defaultInFlightWait,
+		waveThreshold:       defaultRestrictionWaveThreshold,
+		waveWindow:          defaultRestrictionWaveWindow,
+		wavePause:           defaultRestrictionWavePause,
 	}
 	if stateFp != "" {
 		p.load()
@@ -201,21 +233,6 @@ func (p *Pool) SetPreferExpiring(enabled bool) {
 	p.preferExpiring = enabled
 }
 
-// SetCrossDomainFallback 注入裸模型名跨域回退开关（issue #135；false = 零回归）。
-// 与其它 pool.* 参数一致，面板保存配置后经同一条热应用路径立即生效。
-func (p *Pool) SetCrossDomainFallback(enabled bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.crossDomainFallback = enabled
-}
-
-// CrossDomainFallback 报告裸模型名跨域回退开关当前状态（选号侧只读，热改安全）。
-func (p *Pool) CrossDomainFallback() bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.crossDomainFallback
-}
-
 // SetDegrade 注入连败降权参数（main 从 config 解析后调用，issue #114）。
 // 非正值保留原值（用默认，见 defaultDegrade*），风格同 SetBreaker/SetSoftRateMax。
 func (p *Pool) SetDegrade(threshold int, cooldown, cooldownMax time.Duration) {
@@ -261,6 +278,74 @@ func (p *Pool) SetModelRateOf(fn func(realm, model string) string) {
 	p.modelRateOf = fn
 }
 
+// SetModelServes 注入按模型目录的选号过滤（main 用 upstream.Client.ServesModel 装配）。
+// fn 可为 nil（清注入）；回调只在持 p.mu 时被调用，不得反向调用 Pool 方法。
+func (p *Pool) SetModelServes(fn func(uid, realm string, enterprise bool, model string) bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.modelServes = fn
+}
+
+// SetChannelBlocked 注入渠道级模型屏蔽回调（main 用 livecfg.Snapshot.IsChannelBlocked 装配）。
+// 回调在持 p.mu 时被调用，不得反向调用 Pool 方法。
+func (p *Pool) SetChannelBlocked(fn func(target, model string) bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.channelBlocked = fn
+}
+
+// servableFor 账号对该模型可选：healthyForModel（禁用/暂停/冷却）、未被单号/分组/渠道屏蔽、且按目录能接这个模型。
+// 调用方必须已持有 p.mu（读锁或写锁）。
+func (p *Pool) servableFor(e *entry, now time.Time, model string) bool {
+	if !e.healthyForModel(now, model) {
+		return false
+	}
+	if p.refusedModelLocked(e, model) != nil {
+		return false
+	}
+	return p.servesModel(e, model)
+}
+
+// HasRoutableAccountForModel 报告指定 realm 在调用方可见分组范围内是否存在参与选号的账号，
+// 以及其中是否有至少一个账号对该模型不处于确定性拒接（单号/分组/渠道屏蔽、企业目录不含、未过期 11102）。
+// 临时限流（6004）、账号级冷却与在途繁忙仍视为可服务，避免 /v1/models 因瞬时限流抖动。
+func (p *Pool) HasRoutableAccountForModel(realm, model string, keyGroups []string) (hasAccounts, canServe bool) {
+	if p == nil || model == "" {
+		return false, false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := time.Now()
+	for _, e := range p.byUID {
+		if realm != "" && e.a.Realm() != realm {
+			continue
+		}
+		if e.excluded() {
+			continue
+		}
+		if len(keyGroups) > 0 && !slices.ContainsFunc(e.groups, func(g string) bool { return slices.Contains(keyGroups, g) }) {
+			continue
+		}
+		hasAccounts = true
+		if !p.servesModel(e, model) || p.refusedModelLocked(e, model) != nil {
+			continue
+		}
+		if mc, ok := e.modelCooldowns[model]; ok && modelDenied(mc.Reason) && now.Before(mc.Until) {
+			continue
+		}
+		return true, true
+	}
+	return hasAccounts, false
+}
+
+// servesModel 按目录判断账号能不能接这个模型；未注入或模型为空时放行。调用方必须已持有 p.mu。
+func (p *Pool) servesModel(e *entry, model string) bool {
+	if p.modelServes == nil || model == "" {
+		return true
+	}
+	return p.modelServes(e.a.UID, e.a.Realm(), e.a.IsEnterprise(), model)
+}
+
 // SetMaxInFlight 注入单账号最大在途请求数；0 = 不限。负值保留原值。
 func (p *Pool) SetMaxInFlight(n int) {
 	p.mu.Lock()
@@ -303,6 +388,8 @@ func (p *Pool) SetStore(s StoreSnapshotter) {
 // Acquire 为 uid 占一个在途名额（会话粘性命中后调用）；池上限内返回 true。
 // 名额用 entry.inFlight 原子自增，满额返回 false。上限按账号 realm 分档
 // （global 档 maxInFlightGlobal，P1-1；未设置回落 maxInFlight）。
+// 同时检查最近 60 秒 Token 上限（见 tpm.go）与记一次每分钟请求数（见 rpm.go），任一到上限返回 false；
+// 先查 TPM 再扣 RPM，避免 TPM 已满时白白消耗 RPM 名额。
 func (p *Pool) Acquire(uid string) bool {
 	p.mu.RLock()
 	e, ok := p.byUID[uid]
@@ -310,10 +397,23 @@ func (p *Pool) Acquire(uid string) bool {
 		p.mu.RUnlock()
 		return false
 	}
-	limit := p.inFlightLimit(e)
+	limit, rpm, tpm := p.inFlightLimit(e), p.rpmLimit(e), p.tpmLimit(e)
 	p.mu.RUnlock()
+	if !acquireSlot(e, limit) {
+		return false
+	}
+	now := time.Now()
+	// 先检每分钟 Token 上限再扣 RPM 名额：任一超限都退回刚占的在途名额；没真正放出名额，不叫醒排队的请求。
+	if e.tpm.full(tpm, now) || !e.rpm.take(rpm, now) {
+		e.inFlight.Add(-1)
+		return false
+	}
+	return true
+}
+
+// acquireSlot 在途名额 CAS 自增；limit <= 0 不限时计数仍累加（供状态观测），但永不拒绝。
+func acquireSlot(e *entry, limit int) bool {
 	if limit <= 0 {
-		// 不限：计数仍累加（供状态观测），但永不拒绝。
 		e.inFlight.Add(1)
 		return true
 	}
@@ -328,7 +428,8 @@ func (p *Pool) Acquire(uid string) bool {
 	}
 }
 
-// Release 释放一个在途名额。幂等减到 0 为止（防重复释放扣成负数）。
+// Release 释放一个在途名额。幂等减到 0 为止（防重复释放扣成负数）。放出名额后叫醒在等空位的
+// 请求（见 slotwait.go）。
 func (p *Pool) Release(uid string) {
 	p.mu.RLock()
 	e, ok := p.byUID[uid]
@@ -342,6 +443,7 @@ func (p *Pool) Release(uid string) {
 			return
 		}
 		if e.inFlight.CompareAndSwap(cur, cur-1) {
+			p.notifySlotFreed()
 			return
 		}
 	}

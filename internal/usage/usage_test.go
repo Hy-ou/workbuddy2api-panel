@@ -1,9 +1,14 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 package usage
 
 import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -37,8 +42,8 @@ func TestAddAndTotals(t *testing.T) {
 	if len(s.ByRealm) != 2 {
 		t.Fatalf("by_realm = %d 项, want 2", len(s.ByRealm))
 	}
-	if s.ByAccount[0].Realm == "" {
-		t.Fatal("by_account 行缺 realm 标注")
+	if len(s.ByAccount) != 1 || s.ByAccount[0].Realm != "" || !slices.Equal(s.ByAccount[0].Realms, []string{"cn", "global"}) {
+		t.Fatalf("账号行应列出实际使用的两个域: %+v", s.ByAccount)
 	}
 	if len(s.CreditByAccount) != 1 || s.CreditByAccount[0].Key != "uid1" ||
 		s.CreditByAccount[0].CreditSamples != 1 || s.CreditByAccount[0].CreditsPer1MTokens != 10000 {
@@ -351,5 +356,120 @@ func TestCacheTokensPersistRoundtrip(t *testing.T) {
 	snap := r2.Snapshot(0, nil)
 	if snap.CreditByModel[0].CacheHitRate != 75 {
 		t.Fatalf("恢复后 cache_hit_rate=%v want 75", snap.CreditByModel[0].CacheHitRate)
+	}
+}
+
+// TestKeyDimension 密钥维度：同一账号同一模型按密钥分桶，按密钥聚合和筛选；折叠成日桶、落盘读回
+// 都保留密钥；没有密钥的桶（没开鉴权、旧数据）键和以前一样。
+func TestKeyDimension(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.json")
+	r := New(path)
+	old := time.Now().AddDate(0, 0, -100)
+	for _, k := range []string{"ka", "ka", "admin", ""} {
+		r.Add(old, "cn", "u", "m", Delta{TotalTokens: 10, HasTotal: true, Key: k}, true)
+	}
+	r.Add(time.Now(), "cn", "u", "m", Delta{TotalTokens: 1, HasTotal: true, Key: "ka"}, true)
+	if _, ok := r.buckets[bucketKey("h:"+old.Format(hourLayout), "cn", "u", "m", "", "")]; !ok {
+		t.Fatal("没有密钥的桶键应和加密钥维度之前一样")
+	}
+	r.Rollup(time.Now())
+	r.Save()
+
+	r2 := New(path)
+	snap := r2.Snapshot(0, nil)
+	got := map[string]int64{}
+	for _, row := range snap.ByKey {
+		got[row.Key] = row.TotalTokens
+	}
+	if got["ka"] != 21 || got["admin"] != 10 || got[""] != 10 || len(got) != 3 {
+		t.Fatalf("按密钥 = %v", got)
+	}
+	if one := r2.SnapshotWindow(Window{Key: "ka", KeySet: true}, nil, nil); one.Totals.Requests != 3 || one.Totals.TotalTokens != 21 || len(one.ByKey) != 1 {
+		t.Fatalf("只看 ka = %+v", one.Totals)
+	}
+	if none := r2.SnapshotWindow(Window{KeySet: true}, nil, nil); none.Totals.Requests != 1 || none.ByKey[0].Key != "" {
+		t.Fatalf("只看没开鉴权的 = %+v", none.Totals)
+	}
+}
+
+func TestFlushRetriesWithNoNewUsage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.json")
+	r := New(path)
+	r.Add(time.Now(), "cn", "fixture", "model", Delta{Credit: 0.5, HasCredit: true}, true)
+	if err := os.Mkdir(path+".tmp", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.flush(false); err == nil {
+		t.Fatal("写入故障未返回")
+	}
+	if err := os.Remove(path + ".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.flush(false); err != nil {
+		t.Fatal(err)
+	}
+	restored := New(path)
+	if len(restored.buckets) != 1 {
+		t.Fatal("未在没有新请求时补写")
+	}
+	for _, b := range restored.buckets {
+		if b.Req != 1 || b.CR != 0.5 {
+			t.Fatal("恢复后用量错误", b)
+		}
+	}
+}
+
+func TestConcurrentSaveRetainsAccounting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.json")
+	r := New(path)
+	now := time.Now()
+	const writers = 4
+	const rounds = 25
+	done := make(chan error, writers)
+	for range writers {
+		go func() {
+			for range rounds {
+				r.Add(now, "cn", "fixture", "model", Delta{Credit: 0.25, HasCredit: true}, true)
+				if err := r.Save(); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}()
+	}
+	for range writers {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopened := New(path)
+	if len(reopened.buckets) != 1 {
+		t.Fatal("计数桶数量错误")
+	}
+	for _, b := range reopened.buckets {
+		if b.Req != writers*rounds || b.CR != writers*rounds*0.25 {
+			t.Fatalf("并发保存覆盖了新用量：%+v", b)
+		}
+	}
+}
+
+func TestAddNormalizesNonLocalZoneBeforeBucketing(t *testing.T) {
+	origLocal := time.Local
+	time.Local = time.UTC
+	t.Cleanup(func() { time.Local = origLocal })
+
+	cst := time.FixedZone("CST", 8*3600)
+	cstMidnight := time.Date(2026, 12, 3, 0, 0, 0, 0, cst) // 2026-12-02T16:00:00Z
+	before := cstMidnight.Add(-2 * time.Hour)              // 2026-12-02 22:00 CST = 14:00 UTC
+	after := cstMidnight.Add(time.Hour)                    // 2026-12-03 01:00 CST = 17:00 UTC
+
+	r := New("")
+	r.Add(before, "cn", "u1", "m", Delta{TotalTokens: 10, HasTotal: true, Key: "admin"}, true)
+	r.Add(after, "cn", "u1", "m", Delta{TotalTokens: 20, HasTotal: true, Key: "admin"}, true)
+
+	snap := r.SnapshotWindow(Window{From: cstMidnight, KeySet: true, Key: "admin"}, nil, nil)
+	if snap.Totals.Requests != 1 || snap.Totals.TotalTokens != 20 {
+		t.Fatalf("跨时区时间入桶未按 time.Local 对齐: %+v", snap.Totals)
 	}
 }

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 package scheduler
 
 import (
@@ -5,13 +9,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/pool"
+	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
+	"github.com/yreidev/workbuddy2api-panel/internal/upstream/upstreamtest"
 )
 
 // fastActivity 关闭活跃上报账号间限速，避免测试白等 800ms。
@@ -31,6 +37,9 @@ type reportStub struct {
 
 func (s *reportStub) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if upstreamtest.WebSession(w, r) {
+			return
+		}
 		if r.URL.Path == "/v2/report" {
 			s.calls.Add(1)
 			uid := r.Header.Get("X-User-Id")
@@ -55,7 +64,7 @@ func TestRunActivityNowReportsEachAccount(t *testing.T) {
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.Add(&auth.Auth{UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 
 	s.RunActivityNow()
@@ -80,7 +89,7 @@ func TestRunActivityNowSkipsDisabledAndNoToken(t *testing.T) {
 	p.Add(&auth.Auth{UID: "dis", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.Add(&auth.Auth{UID: "notoken", AccessToken: "", RefreshToken: "", ExpiresAt: 9999999999})
 	p.Disable("dis", "test")
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 
 	s.RunActivityNow()
@@ -114,7 +123,7 @@ func TestRunActivityNowErrorDoesNotAbort(t *testing.T) {
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "fail", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.Add(&auth.Auth{UID: "ok", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 
 	s.RunActivityNow() // 不应 panic
@@ -133,12 +142,14 @@ type activityStreakStub struct {
 	reportCalls atomic.Int32
 	days        int  // streak 返回的连登天数
 	streakErr   bool // 让 streak 返回 500
-	noUserId    bool // 待测：上报不带 userId（服务端 200 但静默丢弃）
 	streakHits  atomic.Int32
 }
 
 func (s *activityStreakStub) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if upstreamtest.WebSession(w, r) {
+			return
+		}
 		switch r.URL.Path {
 		case "/v2/report":
 			s.reportCalls.Add(1)
@@ -157,15 +168,6 @@ func (s *activityStreakStub) handler() http.Handler {
 	})
 }
 
-// activityStreakScheduler 构造带 streak 自检 stub 的调度器。
-func activityStreakScheduler(t *testing.T, srv *httptest.Server) (*Scheduler, *pool.Pool) {
-	t.Helper()
-	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
-	return New(Config{Pool: p, Upstream: up}), p
-}
-
 // TestRunActivityNowSelfCheckDaysNormal 上报成功后回读 streak：days>=1 → 无告警。
 func TestRunActivityNowSelfCheckDaysNormal(t *testing.T) {
 	fastActivity(t)
@@ -175,7 +177,7 @@ func TestRunActivityNowSelfCheckDaysNormal(t *testing.T) {
 
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 
 	s.RunActivityNow()
@@ -197,7 +199,7 @@ func TestRunActivityNowSelfCheckSilentDrop(t *testing.T) {
 
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 
 	if !s.checkActivityStreak(p.AuthByUID("u1")) {
@@ -214,7 +216,7 @@ func TestRunActivityNowSelfCheckGETFailure(t *testing.T) {
 
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 
 	// 直接断言 checkActivityStreak：GET 失败 → 告警。
@@ -245,7 +247,7 @@ func TestRunActivityNowSkipsSelfCheckOnReportFail(t *testing.T) {
 
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 
 	s.RunActivityNow() // 不上报成功 → 无自检
@@ -481,6 +483,7 @@ func TestRunActivityNowReportsGlobalAccount(t *testing.T) {
 		GlobalEnabled:     true,
 		ChatBaseCN:        cnSrv.URL,
 		BillingBaseCN:     cnSrv.URL,
+		WebBaseCN:         cnSrv.URL,
 		ChatBaseGlobal:    globalSrv.URL,
 		BillingBaseGlobal: globalSrv.URL,
 	}
@@ -525,6 +528,7 @@ func TestRunActivityNowMixedPoolReportsBoth(t *testing.T) {
 		GlobalEnabled:     true,
 		ChatBaseCN:        cnSrv.URL,
 		BillingBaseCN:     cnSrv.URL,
+		WebBaseCN:         cnSrv.URL,
 		ChatBaseGlobal:    globalSrv.URL,
 		BillingBaseGlobal: globalSrv.URL,
 	}
@@ -567,6 +571,7 @@ func TestRunActivityNowGlobalErrorDoesNotSkipCN(t *testing.T) {
 		GlobalEnabled:     true,
 		ChatBaseCN:        cnSrv.URL,
 		BillingBaseCN:     cnSrv.URL,
+		WebBaseCN:         cnSrv.URL,
 		ChatBaseGlobal:    globalSrv.URL,
 		BillingBaseGlobal: globalSrv.URL,
 	}
@@ -579,33 +584,63 @@ func TestRunActivityNowGlobalErrorDoesNotSkipCN(t *testing.T) {
 	}
 }
 
-// TestCheckinStillSkipsGlobal 回归护栏：本次只放开活跃上报，签到仍跳过 global
-// （上游 a190252 明确「checkin/travel 门控不动」）。误删该 gate 会让国际版去打
-// CN 专属签到端点。
-func TestCheckinStillSkipsGlobal(t *testing.T) {
+// TestCheckinRunsForGlobalAndSkipsStreak 国际版个人号 5.12.5 起支持每日签到，
+// 签到请求必须打到 global base 且刷新余额，不碰 CN base；连登兑换（UserGrowth）仍跳过 global。
+func TestCheckinRunsForGlobalAndSkipsStreak(t *testing.T) {
 	withGlobalSwitch(t)
-	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
+	var cnHits, globalCheckin, globalResource, globalStreak atomic.Int32
+	cnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cnHits.Add(1)
 		w.Write([]byte(`{"code":0,"data":{}}`))
 	}))
-	defer srv.Close()
+	defer cnSrv.Close()
+	globalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/checkin-activity-status"):
+			w.Write([]byte(`{"code":0,"data":{"active":true,"today_checked_in":false}}`))
+		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
+			globalCheckin.Add(1)
+			w.Write([]byte(`{"code":0,"data":{"credit":25}}`))
+		case strings.Contains(r.URL.Path, "/get-user-resource-"):
+			globalResource.Add(1)
+			w.Write([]byte(`{"code":0,"data":{}}`))
+		case strings.Contains(r.URL.Path, "/activity/growth/"):
+			globalStreak.Add(1)
+			w.Write([]byte(`{"code":0,"data":{}}`))
+		default:
+			w.Write([]byte(`{"code":0,"data":{}}`))
+		}
+	}))
+	defer globalSrv.Close()
 
 	p := pool.New("")
 	p.Add(globalAccount(t, "g1"))
 	up := &upstream.Client{
-		HTTP:              srv.Client(),
+		HTTP:              globalSrv.Client(),
 		GlobalEnabled:     true,
-		ChatBaseCN:        srv.URL,
-		BillingBaseCN:     srv.URL,
-		ChatBaseGlobal:    srv.URL,
-		BillingBaseGlobal: srv.URL,
+		ChatBaseCN:        cnSrv.URL,
+		BillingBaseCN:     cnSrv.URL,
+		WebBaseCN:         cnSrv.URL,
+		ChatBaseGlobal:    globalSrv.URL,
+		BillingBaseGlobal: globalSrv.URL,
 	}
 	s := New(Config{Pool: p, Upstream: up})
 
 	s.RunCheckinNow()
 
-	if n := hits.Load(); n != 0 {
-		t.Errorf("checkin global 上游调用=%d want 0（签到仍应跳过 global）", n)
+	if n := globalCheckin.Load(); n != 1 {
+		t.Errorf("global daily-checkin 调用=%d want 1", n)
+	}
+	if n := globalResource.Load(); n == 0 {
+		t.Error("global 签到后应继续刷新余额")
+	}
+	if n := globalStreak.Load(); n != 0 {
+		t.Errorf("global 不应调用连登兑换，实际=%d", n)
+	}
+	if n := cnHits.Load(); n != 0 {
+		t.Errorf("global 账号不应打到 CN base，实际=%d", n)
+	}
+	if st, ok := p.Status("g1"); !ok || !st.CheckinDone {
+		t.Errorf("global 签到成功后应标记 CheckinDone=true: %+v", st)
 	}
 }

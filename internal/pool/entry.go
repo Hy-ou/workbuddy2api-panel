@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 // Package pool 账号池：单一状态机（健康/冷却/熔断/连败降权）+ 在途租约 + 最早到期优先/加权挑选 + state.json 持久化。
 package pool
 
@@ -5,19 +9,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
 )
-
-// degradeReason 连败降权（issue #114）写 reason 的固定文案：与冷却域的
-// reason（"429 rate limit" / "waf 403 block" / "余额不足"）共用一个字段，
-// 运维在 /status 一处即可看到「为什么被降权/冷却」，不新增台账字段。
-const degradeReason = "consecutive failures"
 
 type CoolKind int
 
 const (
-	CoolHard CoolKind = iota // 余额不足 → 冷却到次日 04:00（等签到恢复）
-	CoolSoft                 // 429 → 短冷却
+	CoolHard  CoolKind = iota // 余额不足 → 冷却到次日 04:00（等签到恢复）
+	CoolSoft                  // 429 → 短冷却
+	CoolPause                 // 风控波：同域短时间内多个号被 11140 限制 → 整域暂停（见 wave.go）
 )
 
 func (k CoolKind) String() string {
@@ -26,6 +26,8 @@ func (k CoolKind) String() string {
 		return "hard_credit"
 	case CoolSoft:
 		return "soft_rate"
+	case CoolPause:
+		return "restriction_wave"
 	}
 	return "unknown"
 }
@@ -59,18 +61,12 @@ type TokenUsageDelta struct {
 	TokensPerSecond     float64
 }
 
-// ExpiryBucket 单个自然日到期的积分合计（面板「到期提醒」快照用）。
-// 与 upstream.ExpiryBucket 同构；单独定义是为了不让底层 pool 反向依赖 upstream。
-type ExpiryBucket struct {
-	Date     string    `json:"date"`
-	ExpireAt time.Time `json:"expires_at,omitempty"`
-	Remain   int64     `json:"remain"`
-}
-
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
-	UID          string `json:"uid"`
-	Nickname     string `json:"nickname,omitempty"`
+	UID      string `json:"uid"`
+	Nickname string `json:"nickname,omitempty"`
+	// Note 面板里给账号写的备注（只在面板上显示，不发给上游）；空 = 没写。
+	Note         string `json:"note,omitempty"`
 	Credits      int64  `json:"credits"`
 	CreditsTotal int64  `json:"credits_total,omitempty"` // 积分总额度（各套餐聚合）；0 = 未知（旧 state/查询失败）
 	// CreditsExpiring / CreditsEarliestExpiry / CreditsEarliestRemaining 描述当前积分中
@@ -79,11 +75,7 @@ type Status struct {
 	CreditsExpiring          int64     `json:"credits_expiring,omitempty"`
 	CreditsEarliestExpiry    time.Time `json:"credits_earliest_expiry,omitempty"`
 	CreditsEarliestRemaining int64     `json:"credits_earliest_remaining,omitempty"`
-	// CreditsExpiryBuckets 全部未来到期批次按自然日聚合（date/expires_at/remain）。
-	// 面板首页「积分到期提醒」快照直接用它渲染，与「检查」的逐包按日汇总同口径；
-	// 只有最早一批的旧字段无法表达「同一天多个包」「后续批次」「7 天内合计」。
-	CreditsExpiryBuckets []ExpiryBucket `json:"credits_expiry_buckets,omitempty"`
-	Cooling              bool           `json:"cooling"`
+	Cooling                  bool      `json:"cooling"`
 	CoolKind                 string    `json:"cool_kind,omitempty"`
 	CoolRemaining            int64     `json:"cool_remaining_sec,omitempty"`
 	Until                    time.Time `json:"until,omitempty"`
@@ -95,26 +87,36 @@ type Status struct {
 	RateLimitedModels []RateLimitedModel `json:"rate_limited_models,omitempty"`
 	// Realm 账号域（cn/global，auth.Realm() 计算值；含 global.enabled 开关闸）。
 	// 供面板/状态接口按域分组展示。
-	Realm           string     `json:"realm,omitempty"`
+	Realm string `json:"realm,omitempty"`
 	// Enterprise 企业版账号（auth.EnterpriseID 非空，计算值不落盘）。
 	// 企业版无个人成长体系（签到/成长任务/连登/旅行/夜猫子 上游均拒），
 	// 面板据此隐藏对应按钮；选号、保活、额度展示不受影响。
-	Enterprise      bool       `json:"enterprise,omitempty"`
-	Disabled        bool       `json:"disabled"`
-	DisabledReason  string     `json:"disabled_reason,omitempty"` // 仅 disabled 账号：禁用原因（运维可见）
+	Enterprise     bool   `json:"enterprise,omitempty"`
+	Disabled       bool   `json:"disabled"`
+	DisabledReason string `json:"disabled_reason,omitempty"` // 仅 disabled 账号：禁用原因（运维可见）
 	// Paused 暂停选号：退出选号候选（与 disabled 一样不参与选号），但**照常参与**
 	// 签到 / 活跃上报 / 保活 / 余额刷新四类保号任务。与 disabled 正交——disabled 是
 	// 「授权/session 终态，需人工 revive」，paused 是「运维临时让位」（多号轮换场景），
 	// 账号本身健康，只是暂不接流量。
-	Paused          bool       `json:"paused,omitempty"`
-	SuccessCount    int64      `json:"success_count,omitempty"`
-	ErrTotal        int64      `json:"err_total,omitempty"`
-	LastSuccessTime time.Time  `json:"last_success,omitempty"`
-	LastErrTime     time.Time  `json:"last_err,omitempty"`
+	Paused bool `json:"paused,omitempty"`
+	// ProxyBlocked 代理池拦着这个号的原因（见 entry.proxyBlocked）；空为没拦。拦着的号不参与选号，
+	// 定时任务也跳过。
+	ProxyBlocked    string    `json:"proxy_blocked,omitempty"`
+	SuccessCount    int64     `json:"success_count,omitempty"`
+	ErrTotal        int64     `json:"err_total,omitempty"`
+	LastSuccessTime time.Time `json:"last_success,omitempty"`
+	// LastLiveness 最近一次测活的结果；没测过为 nil。
+	LastLiveness *LivenessResult `json:"last_liveness,omitempty"`
+	// BlockedModels 号不接的模型（上游拒绝后自动加的、面板手动加的）。
+	BlockedModels []BlockedModel `json:"blocked_models,omitempty"`
+	// Groups 号所在的分组 id；Priority 优先级，越小越先用，默认 0。
+	Groups      []string  `json:"groups,omitempty"`
+	Priority    int       `json:"priority"`
+	LastErrTime time.Time `json:"last_err,omitempty"`
 	// CheckinDone 本地今日已签到（签到成功或上游"今天已签到"幂等拒绝均算）。
 	// global 域账号无签到体系，恒为 false。面板签到按钮据此显示 签到/已签。
-	CheckinDone bool        `json:"checkin_done,omitempty"`
-	TokenUsage  TokenUsage  `json:"token_usage,omitempty"`
+	CheckinDone bool       `json:"checkin_done,omitempty"`
+	TokenUsage  TokenUsage `json:"token_usage,omitempty"`
 	// ModelCosts 每模型实测成本台账（P1-anti-monopoly 可观测性）：运维据此自查
 	//「为什么总选它」——tier 0（免费）垄断 / tier 2 单价排序一眼可见。
 	// 仅 modelCostTTL 内的有效观测，每模型一行（cost_per_1k + last_seen +
@@ -147,7 +149,7 @@ type ModelCostStatus struct {
 // RateLimitedModel 单个被限流模型的台账行（issue #36）。
 type RateLimitedModel struct {
 	Model string `json:"model"`
-	// Kind 区分限流与模型不可用：6004 是 rate_limit，11102 是 model_unavailable。
+	// Kind 区分限流与模型不可用：6000–6008 按模型限额与 14003 模型繁忙是 rate_limit，11102 是 model_unavailable。
 	Kind string `json:"kind"`
 	// Until 冷却到期时刻 = 该模型的独立冷却截止（modelCooldowns[m].Until，截断后），
 	// 多模型限流时不再等于 Status.Until（账号级）。
@@ -201,9 +203,6 @@ type entry struct {
 	creditsExpiring          int64
 	creditsEarliestExpiry    time.Time
 	creditsEarliestRemaining int64
-	// expiryBuckets 全部未来到期批次按自然日聚合（升序）。供面板快照展示与
-	// NoteModelCost 的 FEFO 近似扣减；由 SetCreditsSnapshot 整体替换。
-	expiryBuckets []ExpiryBucket
 	successCount             int64      // 累计成功
 	errTotal                 int64      // 累计错误（供成功率权重 successRate = successCount/(successCount+errTotal)，不清零）
 	lastErr                  time.Time  // 最近一次错误时间
@@ -219,9 +218,21 @@ type entry struct {
 	// paused 暂停选号：与 disabled 正交。置位后退出选号候选（healthy 判否），
 	// 但保号任务遍历只按 Disabled 过滤，故 paused 号天然继续参与签到 / 活跃上报 /
 	// 保活 / 余额刷新。持久化（state.json），跨重启不丢。
-	paused         bool
-	reason         string
-	lastUsed       time.Time // 最近被选中时刻（防并发撞号）
+	paused bool
+	// proxyBlocked 代理池拦住这个号的原因（号的代理不通或到期、在等代理、开着「只许走号的代理」却没绑，
+	// 见 internal/proxies）：非空时不参与选号、不测活，定时任务也跳过（看 Status.ProxyBlocked），不罚号。
+	// 运行态，由代理池推送（SetProxyBlocked），不持久化：重启后代理池登记号时重新推一遍。
+	proxyBlocked string
+	note         string // 面板备注（Status.Note），持久化
+	// blockedModels 号不接的模型（见 blockedmodels.go），持久化。
+	blockedModels []BlockedModel
+	// groups 号所在的分组 id，priority 号的优先级（越小越先用，见 groups.go），都持久化。
+	groups   []string
+	priority int
+	reason   string
+	// liveness 最近一次测活的结果（Status.LastLiveness），持久化；nil = 没测过。
+	liveness *LivenessResult
+	lastUsed time.Time // 最近被选中时刻（防并发撞号）
 	// usedSeq 单调递增的选中序号：每次被 pick 选中时取 p.pickSeq 自增值。
 	// Windows 等平台 time.Now() 精度有限（~0.5ms），高并发/快速连续选号时多个
 	// 账号 lastUsed 完全相等，基于 wall-clock 的 LRU/防惊群判定失效。
@@ -270,6 +281,10 @@ type entry struct {
 	modelCost map[string]modelCostEntry
 	// inFlight 单账号在途请求数（运行态，不持久化）。用 atomic 避免 Pick 热路径拿写锁。
 	inFlight atomic.Int64
+	// rpm 最近 60 秒占到名额的时刻（每号每分钟请求数上限，见 rpm.go），运行态，不持久化。
+	rpm rpmCounter
+	// tpm 最近 60 秒累计消耗的 token 样本（每号每分钟 Token 上限，见 tpm.go），运行态，不持久化。
+	tpm tpmCounter
 }
 
 // modelCostOf 返回该账号在指定 model 上的有效成本观测；无观测或观测过期返回 ok=false。
@@ -287,11 +302,16 @@ func (e *entry) modelCostOf(model string, now time.Time) (modelCostEntry, bool) 
 	return mc, true
 }
 
+// excluded 报告账号是不是根本不参与选号：禁用、暂停选号、被代理池拦着（与冷却熔断无关）。
+func (e *entry) excluded() bool {
+	return e.disabled || e.paused || e.proxyBlocked != ""
+}
+
 // healthy 报告账号当前是否可选（未禁用、未处于任一冷却/熔断/连败降权期）。
 // 连败降权与冷却/熔断同入本判定（取更长者不叠加：三个截止是并列的或门，
 // 只要任一未到期即不可选，天然「并存取更远者」——不需要显式比较长短）。
 func (e *entry) healthy(now time.Time) bool {
-	if e.disabled || e.paused {
+	if e.excluded() {
 		return false
 	}
 	if !e.until.IsZero() && now.Before(e.until) {
@@ -312,7 +332,7 @@ func (e *entry) healthy(now time.Time) bool {
 // healthyForModel 与 ServableNow 共用本谓词，保证 chat 选号与探活口径一致。
 // 调用方负责 now 与冷却有效性的判断（本方法只看形态，不看冷却是否已过期）。
 func (e *entry) modelExempt() bool {
-	if e.disabled || e.paused || !e.until.IsZero() || !e.degradeUntil.IsZero() || !e.breakerUntil.IsZero() {
+	if e.excluded() || !e.until.IsZero() || !e.degradeUntil.IsZero() || !e.breakerUntil.IsZero() {
 		return false
 	}
 	for _, mc := range e.modelCooldowns {
@@ -346,12 +366,15 @@ func (e *entry) modelCooled(now time.Time, reqModel string) bool {
 // 任意多个模型同时限流：被 B 限流的账号对 A 请求仍可选（A 不在 modelCooldowns 拦截
 // 且账号级 healthy 成立）。空 reqModel / 未记录模型 → 等价 healthy。
 func (e *entry) healthyForModel(now time.Time, reqModel string) bool {
-	if e.disabled || e.paused {
+	if e.excluded() {
 		return false
 	}
 	if e.modelCooled(now, reqModel) {
 		// 该模型在 6004 独立冷却中 → 不可选。
 		return false
+	}
+	if e.refusedBy(reqModel) != nil {
+		return false // 号的名单里不接这个模型
 	}
 	// 账号级冷却/熔断先判；若未冷却则由账号级健康决定。
 	return e.healthy(now)
@@ -437,16 +460,24 @@ type stateAccount struct {
 	CreditsTotal int64     `json:"credits_total,omitempty"`
 	Disabled     bool      `json:"disabled"`
 	Paused       bool      `json:"paused,omitempty"`
+	Note         string    `json:"note,omitempty"`
 	Reason       string    `json:"reason,omitempty"`
 	Until        time.Time `json:"until,omitempty"`
-	CoolKind     CoolKind  `json:"cool_kind"`
-	SuccessCount int64     `json:"success_count,omitempty"`
+	// Liveness 最近一次测活的结果（entry.liveness 同源）。
+	Liveness *LivenessResult `json:"liveness,omitempty"`
+	// BlockedModels 号不接的模型（entry.blockedModels 同源）。
+	BlockedModels []BlockedModel `json:"blocked_models,omitempty"`
+	// Groups / Priority 号所在的分组与优先级（entry.groups / entry.priority 同源）。
+	Groups       []string `json:"groups,omitempty"`
+	Priority     int      `json:"priority,omitempty"`
+	CoolKind     CoolKind `json:"cool_kind"`
+	SuccessCount int64    `json:"success_count,omitempty"`
 	// err_total 累计错误计数。旧版 err_count（连续错误）仍可读：加载时映射到 err_total，
 	// 仅作一次性迁移，不再回写 err_count。
-	ErrTotal    int64      `json:"err_total,omitempty"`
-	ErrCount       int        `json:"err_count,omitempty"` // 兼容旧文件的迁移源，仅读取
-	LastSuccess    time.Time  `json:"last_success,omitempty"`
-	LastErr        time.Time  `json:"last_err,omitempty"`
+	ErrTotal    int64     `json:"err_total,omitempty"`
+	ErrCount    int       `json:"err_count,omitempty"` // 兼容旧文件的迁移源，仅读取
+	LastSuccess time.Time `json:"last_success,omitempty"`
+	LastErr     time.Time `json:"last_err,omitempty"`
 	// LastCheckinDay 最近一次签到成功的本地日期（entry.lastCheckinDay 同源）。
 	// 持久化以保留「当日已签」状态：签到后重启，面板按钮不回退成「签到」。
 	LastCheckinDay string     `json:"last_checkin_day,omitempty"`
@@ -478,9 +509,6 @@ type stateAccount struct {
 	// 与 CreditsExpiring 一并持久化，重启后首次请求仍可沿用最近一次余额快照。
 	CreditsEarliestExpiry    time.Time `json:"credits_earliest_expiry,omitempty"`
 	CreditsEarliestRemaining int64     `json:"credits_earliest_remaining,omitempty"`
-	// CreditsExpiryBuckets 全部未来到期批次按自然日聚合。持久化后重启即可用完整
-	// 快照渲染首页卡片；恢复时惰性剔除已过期/零剩余条目。
-	CreditsExpiryBuckets []ExpiryBucket `json:"credits_expiry_buckets,omitempty"`
 	// ModelCooldowns 模型级独立冷却表（model → 冷却记录：6004 重置墙钟 / 11102
 	// 负缓存退避）。持久化：6004 对齐上游重置墙钟后单模型冷却可长达数小时，
 	// 跨重启是常态；不持久化会导致 healthyForModel 重启失忆、重新踩雷区。
@@ -513,8 +541,9 @@ type stateModelCost struct {
 
 // stateFile 持久化格式。
 type stateFile struct {
-	Accounts   map[string]stateAccount   `json:"accounts"`
-	Scheduling map[string]scheduleCursor `json:"scheduling,omitempty"`
+	Accounts map[string]stateAccount `json:"accounts"`
+	// Groups 账号分组（见 groups.go）；号在哪些组记在各号的 groups 里。
+	Groups []Group `json:"groups,omitempty"`
 }
 
 // flushInterval 后台落盘周期。

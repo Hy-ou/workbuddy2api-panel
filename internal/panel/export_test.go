@@ -1,214 +1,242 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 package panel
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/pool"
+	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
 )
 
-// newExportTestPanel 构造带单账号的测试面板（Pool 内账号与磁盘 auth 文件同构）。
-func newExportTestPanel(t *testing.T) (*Panel, *auth.Auth) {
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// newIOPanel 构建导入导出测试用的面板：上游一律 400（导入后的签到 / 激活 / 余额查询
+// 只会失败记日志，不联网），凭证落到临时目录。
+func newIOPanel(t *testing.T, auths ...*auth.Auth) (*Panel, string) {
 	t.Helper()
-	a := &auth.Auth{
-		AccessToken:  "at-secret",
-		RefreshToken: "rt-secret",
-		ExpiresAt:    1753600000,
-		Domain:       "www.codebuddy.cn",
-		UID:          "u-1",
-		EnterpriseID: "ent-1",
-		Nickname:     "nick",
-		DeviceToken:  "device-secret",
+	p := pool.New("")
+	for _, a := range auths {
+		p.Add(a)
 	}
-	if _, err := auth.BackfillRealmFor(a, "cn"); err != nil {
-		t.Fatalf("set realm: %v", err)
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: rtFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 400, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"code":400}`))}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
 	}
-	pl := pool.New("")
-	t.Cleanup(pl.Close)
-	pl.Add(a)
-	return New(Config{Version: "test", APIKey: "test-key", Pool: pl}), a
+	dir := t.TempDir()
+	return New(Config{Version: "test", Pool: p, Upstream: up, AuthDir: dir}), dir
 }
 
-// TestAccountExport 单账号导出：鉴权通过后返回附件 JSON，内容与 auth 文件同构，
-// 且响应头禁止缓存（文件含 token 明文）。
-func TestAccountExport(t *testing.T) {
-	p, a := newExportTestPanel(t)
+func postFile(t *testing.T, p *Panel, path string, content []byte) map[string]any {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, _ := mw.CreateFormFile("file", "accounts.json")
+	_, _ = fw.Write(content)
+	_ = mw.Close()
+	req := httptest.NewRequest("POST", path, &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("%s: code=%d body=%s", path, rec.Code, rec.Body)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("%s: bad json %s", path, rec.Body)
+	}
+	return out
+}
 
-	req := httptest.NewRequest("GET", "/panel/api/accounts/"+a.UID+"/export", nil)
-	req.Header.Set("Authorization", "Bearer test-key")
-	rr := httptest.NewRecorder()
-	p.ServeHTTP(rr, req)
+func loadAuth(t *testing.T, dir, uid string) *auth.Auth {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, "workbuddy-"+uid+".json"))
+	if err != nil {
+		t.Fatalf("read auth file: %v", err)
+	}
+	a, err := auth.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse auth file: %v", err)
+	}
+	return a
+}
 
-	if rr.Code != http.StatusOK {
-		t.Fatalf("code=%d body=%s", rr.Code, rr.Body.String())
+// 导出再导入不丢信息：企业 ID、域、设备 token 原样回来（cockpit 格式做不到）；
+// 批量导出得到数组，单个对象文件同样能导入。
+func TestAccountsExportImportRoundTrip(t *testing.T) {
+	ent := &auth.Auth{
+		UID: "ent-1", AccessToken: "at-ent", RefreshToken: "rt-ent", ExpiresAt: 1900000000,
+		Domain: "copilot.tencent.com", EnterpriseID: "corp-9", Nickname: "企业号", DeviceToken: "dev-tok",
 	}
-	if ct := rr.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
-		t.Errorf("Content-Type=%q want application/json", ct)
+	_, _ = ent.BackfillRealm()
+	glb := &auth.Auth{
+		UID: "glb-1", AccessToken: "at-glb", RefreshToken: "rt-glb", ExpiresAt: 1900000000,
+		Domain: "www.workbuddy.ai", Nickname: "国际号",
 	}
-	if cd := rr.Header().Get("Content-Disposition"); cd != `attachment; filename="workbuddy-u-1.json"` {
-		t.Errorf("Content-Disposition=%q", cd)
+	if _, err := auth.BackfillRealmFor(glb, "global"); err != nil {
+		t.Fatal(err)
 	}
-	if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
-		t.Errorf("Cache-Control=%q want no-store", cc)
+	src, _ := newIOPanel(t, ent, glb)
+
+	rec := postJSON(t, src, "/panel/api/accounts/export", `{"uids":["ent-1","glb-1","ent-1"]}`)
+	if rec.Code != 200 {
+		t.Fatalf("export code=%d body=%s", rec.Code, rec.Body)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("凭证响应必须 no-store，got %q", rec.Header().Get("Cache-Control"))
+	}
+	var exp struct {
+		Accounts []json.RawMessage `json:"accounts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &exp); err != nil || len(exp.Accounts) != 2 {
+		t.Fatalf("want 2 docs (重复 uid 只出一次), got %d err=%v body=%s", len(exp.Accounts), err, rec.Body)
 	}
 
-	var doc struct {
-		Auth struct {
-			AccessToken  string `json:"accessToken"`
-			RefreshToken string `json:"refreshToken"`
-			ExpiresAt    int64  `json:"expiresAt"`
-			Domain       string `json:"domain"`
-			Realm        string `json:"realm"`
-		} `json:"auth"`
-		Account struct {
-			UID          string `json:"uid"`
-			EnterpriseID string `json:"enterpriseId"`
-			Nickname     string `json:"nickname"`
-		} `json:"account"`
-		DeviceToken string `json:"device_token"`
+	dst, dir := newIOPanel(t)
+	batch, _ := json.Marshal(exp.Accounts)
+	if out := postFile(t, dst, "/panel/api/import", batch); out["imported"] != float64(2) {
+		t.Fatalf("batch import: %v", out)
 	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &doc); err != nil {
-		t.Fatalf("exported body is not json: %v\n%s", err, rr.Body.String())
+	got := loadAuth(t, dir, "ent-1")
+	if got.EnterpriseID != "corp-9" || got.DeviceToken != "dev-tok" || got.Realm() != "cn" ||
+		got.AccessToken != "at-ent" || got.RefreshToken != "rt-ent" || got.Nickname != "企业号" || got.ExpiresAt != 1900000000 {
+		t.Fatalf("企业号导回来丢了字段: %+v realm=%s", got, got.Realm())
 	}
-	if doc.Auth.AccessToken != "at-secret" || doc.Auth.RefreshToken != "rt-secret" ||
-		doc.Auth.ExpiresAt != 1753600000 || doc.Auth.Domain != "www.codebuddy.cn" ||
-		doc.Auth.Realm != "cn" {
-		t.Errorf("auth fields mismatch: %+v", doc.Auth)
+	if g := loadAuth(t, dir, "glb-1"); g.Realm() != "global" {
+		t.Fatalf("国际号导回来域变了: %s", g.Realm())
 	}
-	if doc.Account.UID != "u-1" || doc.Account.EnterpriseID != "ent-1" || doc.Account.Nickname != "nick" {
-		t.Errorf("account fields mismatch: %+v", doc.Account)
+	if dst.cfg.Pool.AuthByUID("ent-1") == nil || dst.cfg.Pool.AuthByUID("glb-1") == nil {
+		t.Fatal("导入后应热加载进池")
 	}
-	if doc.DeviceToken != "device-secret" {
-		t.Errorf("device_token = %q", doc.DeviceToken)
+
+	// 单个导出的文件是一个对象（workbuddy-<uid>.json 原样），也要能导入。
+	single, dir2 := newIOPanel(t)
+	if out := postFile(t, single, "/panel/api/import", exp.Accounts[0]); out["imported"] != float64(1) {
+		t.Fatalf("single import: %v", out)
+	}
+	if loadAuth(t, dir2, "ent-1").EnterpriseID != "corp-9" {
+		t.Fatal("单个对象导入丢了企业 ID")
 	}
 }
 
-// TestAccountsExport 批量导出：一个 JSON 数组，元素与单账号导出同构；响应头
-// 回显导出/跳过数量；空凭证账号跳过但不阻断其余账号。
-func TestAccountsExport(t *testing.T) {
-	pl := pool.New("")
-	t.Cleanup(pl.Close)
-	for _, a := range []*auth.Auth{
-		{AccessToken: "at-1", RefreshToken: "rt-1", ExpiresAt: 1753600000, Domain: "www.codebuddy.cn", UID: "u-1", Nickname: "n1"},
-		{AccessToken: "at-2", RefreshToken: "rt-2", ExpiresAt: 1753600001, Domain: "www.workbuddy.ai", UID: "u-2", Nickname: "n2"},
-		{UID: "u-bad"}, // 空凭证：批量导出应跳过
-	} {
-		if _, err := auth.BackfillRealmFor(a, auth.ResolveRealm("", a.Domain)); err != nil {
-			t.Fatalf("set realm: %v", err)
+// 有 uid 不在池里时整单拒绝：少导一个号而用户以为导全了，比报错更糟。
+func TestAccountsExportMissingUID(t *testing.T) {
+	p, _ := newIOPanel(t, &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt"})
+	if rec := postJSON(t, p, "/panel/api/accounts/export", `{"uids":["u1","nope"]}`); rec.Code != 404 || !strings.Contains(rec.Body.String(), "nope") {
+		t.Fatalf("missing uid: code=%d body=%s", rec.Code, rec.Body)
+	}
+	if rec := postJSON(t, p, "/panel/api/accounts/export", `{"uids":[]}`); rec.Code != 400 {
+		t.Fatalf("empty uids: code=%d", rec.Code)
+	}
+}
+
+// cockpit tools 格式照常可导入（新旧两个路径），expires_at 兼容毫秒与秒，域按显式 realm 或 domain（含 codebuddy.ai）推断；缺字段的项跳过并报原因。
+func TestImportCockpitFormat(t *testing.T) {
+	file := []byte(`[
+		{"id":"c1","uid":"ck-1","access_token":"at1","refresh_token":"rt1","expires_at":1900000000000,"domain":"www.workbuddy.ai","email":"a@example.com"},
+		{"id":"c2","uid":"ck-2","access_token":"","refresh_token":"rt2"},
+		{"id":"c3","uid":"ck-sec","access_token":"at3","refresh_token":"rt3","expires_at":1900000000,"domain":"www.codebuddy.ai","nickname":"秒级"},
+		{"id":"c4","uid":"ck-rlm","access_token":"at4","refresh_token":"rt4","expires_at":0,"realm":"global","nickname":"显式国际"}
+	]`)
+	for _, path := range []string{"/panel/api/import", "/panel/api/import/cockpit"} {
+		p, dir := newIOPanel(t)
+		out := postFile(t, p, path, file)
+		if out["imported"] != float64(3) || out["skipped"] != float64(1) {
+			t.Fatalf("%s: %v", path, out)
 		}
-		pl.Add(a)
-	}
-	p := New(Config{Version: "test", APIKey: "test-key", Pool: pl})
-
-	req := httptest.NewRequest("GET", "/panel/api/accounts/export", nil)
-	req.Header.Set("Authorization", "Bearer test-key")
-	rr := httptest.NewRecorder()
-	p.ServeHTTP(rr, req)
-
-	if rr.Code != http.StatusOK {
-		t.Fatalf("code=%d body=%s", rr.Code, rr.Body.String())
-	}
-	if ct := rr.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
-		t.Errorf("Content-Type=%q want application/json", ct)
-	}
-	if cd := rr.Header().Get("Content-Disposition"); !strings.Contains(cd, "workbuddy-accounts-") || !strings.HasSuffix(cd, `.json"`) {
-		t.Errorf("Content-Disposition=%q", cd)
-	}
-	if got := rr.Header().Get("X-Exported-Count"); got != "2" {
-		t.Errorf("X-Exported-Count=%q want 2", got)
-	}
-	if got := rr.Header().Get("X-Skipped-Count"); got != "1" {
-		t.Errorf("X-Skipped-Count=%q want 1", got)
-	}
-
-	var docs []struct {
-		Auth struct {
-			AccessToken  string `json:"accessToken"`
-			RefreshToken string `json:"refreshToken"`
-			Realm        string `json:"realm"`
-		} `json:"auth"`
-		Account struct {
-			UID string `json:"uid"`
-		} `json:"account"`
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &docs); err != nil {
-		t.Fatalf("batch body is not a json array: %v\n%s", err, rr.Body.String())
-	}
-	if len(docs) != 2 {
-		t.Fatalf("len(docs)=%d want 2", len(docs))
-	}
-	if docs[0].Account.UID != "u-1" || docs[1].Account.UID != "u-2" {
-		t.Errorf("batch order = %q, %q want u-1, u-2", docs[0].Account.UID, docs[1].Account.UID)
-	}
-	if docs[0].Auth.AccessToken != "at-1" || docs[1].Auth.RefreshToken != "rt-2" {
-		t.Errorf("batch tokens mismatch: %+v", docs)
-	}
-	if docs[0].Auth.Realm != "cn" || docs[1].Auth.Realm != "global" {
-		t.Errorf("batch realms = %q, %q", docs[0].Auth.Realm, docs[1].Auth.Realm)
+		a := loadAuth(t, dir, "ck-1")
+		if a.Realm() != "global" || a.ExpiresAt != 1900000000 || a.Nickname != "a@example.com" {
+			t.Fatalf("%s: cockpit 毫秒转换不对: %+v realm=%s", path, a, a.Realm())
+		}
+		sec := loadAuth(t, dir, "ck-sec")
+		if sec.Realm() != "global" || sec.ExpiresAt != 1900000000 || sec.Nickname != "秒级" {
+			t.Fatalf("%s: cockpit 秒级或 codebuddy.ai 转换不对: %+v realm=%s", path, sec, sec.Realm())
+		}
+		rlm := loadAuth(t, dir, "ck-rlm")
+		if rlm.Realm() != "global" || rlm.ExpiresAt != 0 || !rlm.NeedsRefresh(0) {
+			t.Fatalf("%s: cockpit 显式 realm 或空到期时间不对: %+v realm=%s", path, rlm, rlm.Realm())
+		}
 	}
 }
 
-// TestAccountsExportEmptyPool 没有可导出账号时返回 404，而不是空数组文件。
-func TestAccountsExportEmptyPool(t *testing.T) {
-	pl := pool.New("")
-	t.Cleanup(pl.Close)
-	p := New(Config{Version: "test", APIKey: "test-key", Pool: pl})
-	req := httptest.NewRequest("GET", "/panel/api/accounts/export", nil)
-	req.Header.Set("Authorization", "Bearer test-key")
-	rr := httptest.NewRecorder()
-	p.ServeHTTP(rr, req)
-	if rr.Code != http.StatusNotFound {
-		t.Fatalf("code=%d want 404 (body=%s)", rr.Code, rr.Body.String())
+// 坏文件整体拒收（400）；坏的单项跳过并报原因，其余照常导入。
+func TestImportRejectsBadInput(t *testing.T) {
+	p, dir := newIOPanel(t)
+	for name, content := range map[string]string{
+		"不是 JSON":  `{broken`,
+		"空数组":      `[]`,
+		"数组元素不是对象": `["x"]`,
+	} {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		fw, _ := mw.CreateFormFile("file", "a.json")
+		_, _ = fw.Write([]byte(content))
+		_ = mw.Close()
+		req := httptest.NewRequest("POST", "/panel/api/import", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		want := 400
+		if name == "数组元素不是对象" {
+			want = 200 // 能拆成项，单项解析失败按跳过处理
+		}
+		if rec.Code != want {
+			t.Errorf("%s: code=%d want %d body=%s", name, rec.Code, want, rec.Body)
+		}
 	}
-}
-
-// TestAccountsExportAuth 批量导出同样必须走面板鉴权。
-func TestAccountsExportAuth(t *testing.T) {
-	p, _ := newExportTestPanel(t)
-	rr := httptest.NewRecorder()
-	p.ServeHTTP(rr, httptest.NewRequest("GET", "/panel/api/accounts/export", nil))
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("no key: code=%d want 401", rr.Code)
-	}
-}
-
-// TestAccountExportAuthAndNotFound 导出接口必须走面板鉴权；未知 UID 返回 404，
-// 且错误响应不能泄露凭证。
-func TestAccountExportAuthAndNotFound(t *testing.T) {
-	p, _ := newExportTestPanel(t)
-
-	// 无密钥 → 401。
-	rr := httptest.NewRecorder()
-	p.ServeHTTP(rr, httptest.NewRequest("GET", "/panel/api/accounts/u-1/export", nil))
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("no key: code=%d want 401", rr.Code)
+	// 没带 file 字段 / 不是 multipart。
+	for _, ct := range []string{"multipart/form-data; boundary=x", "application/json"} {
+		req := httptest.NewRequest("POST", "/panel/api/import", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", ct)
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != 400 {
+			t.Errorf("Content-Type=%s: code=%d want 400", ct, rec.Code)
+		}
 	}
 
-	// 未知账号 → 404。
-	req := httptest.NewRequest("GET", "/panel/api/accounts/missing/export", nil)
-	req.Header.Set("Authorization", "Bearer test-key")
-	rr = httptest.NewRecorder()
-	p.ServeHTTP(rr, req)
-	if rr.Code != http.StatusNotFound {
-		t.Fatalf("missing account: code=%d want 404", rr.Code)
+	out := postFile(t, p, "/panel/api/import", []byte(`[
+		{"auth":{"accessToken":"at","refreshToken":""},"account":{"uid":"gw-1"}},
+		{"auth":{"accessToken":"at","refreshToken":"rt"},"account":{"uid":"../evil"}},
+		{"id":"c3","uid":"../evil","access_token":"at","refresh_token":"rt"},
+		{"id":"c4","uid":"ck-4","access_token":"at","refresh_token":"rt","expires_at":0,"nickname":"四号"}
+	]`))
+	if out["imported"] != float64(1) || out["skipped"] != float64(3) {
+		t.Fatalf("应导入 1 个、跳过 3 个: %v", out)
 	}
-	if strings.Contains(rr.Body.String(), "at-secret") {
-		t.Error("404 response must not leak tokens")
+	errs, _ := out["errors"].([]any)
+	joined := ""
+	for _, e := range errs {
+		joined += e.(string) + "\n"
 	}
-}
-
-// TestAccountExportInvalidUID 非法 UID（路径穿越形态）不得进入导出逻辑。
-func TestAccountExportInvalidUID(t *testing.T) {
-	p, _ := newExportTestPanel(t)
-	req := httptest.NewRequest("GET", "/panel/api/accounts/..%2Fevil/export", nil)
-	req.Header.Set("Authorization", "Bearer test-key")
-	rr := httptest.NewRecorder()
-	p.ServeHTTP(rr, req)
-	if rr.Code != http.StatusNotFound && rr.Code != http.StatusBadRequest {
-		t.Fatalf("invalid uid: code=%d want 404/400 (body=%s)", rr.Code, rr.Body.String())
+	for _, want := range []string{"missing required fields (uid=gw-1)", "invalid uid (uid=../evil)", "invalid uid (id=c3)"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("跳过原因缺 %q: %s", want, joined)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "evil.json")); err == nil {
+		t.Error("非法 uid 不得写出目录外的文件")
+	}
+	// cockpit 没给过期时间：保留 0 让首次使用或保活刷新补齐真实到期时间，昵称原样保留。
+	a := loadAuth(t, dir, "ck-4")
+	if a.ExpiresAt != 0 || !a.NeedsRefresh(0) || a.Nickname != "四号" {
+		t.Errorf("缺省过期时间或昵称不对: exp=%d nick=%q", a.ExpiresAt, a.Nickname)
 	}
 }

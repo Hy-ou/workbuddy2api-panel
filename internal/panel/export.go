@@ -1,101 +1,61 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 package panel
 
 import (
 	"encoding/json"
-	"fmt"
 	"log"
 	"net/http"
-	"strconv"
-	"time"
+	"strings"
 )
 
-// accountExport 一键导出单个账号的凭证 JSON（与 auths/workbuddy-*.json 同构，
-// 可直接放回 auths/ 目录或导入其他部署）。
+// accountsExport 导出账号凭证，供备份或迁到另一台网关。每项与数据目录里的
+// workbuddy-<uid>.json 同形（auth.Document），面板「导入」原样认回，企业 ID / 域 /
+// 设备 token 不丢；绑了代理的号还带 proxy_url（代理的完整地址，含密码），导进别的网关时认出同一个代理。
 //
-//	GET /panel/api/accounts/{uid}/export
+//	POST /panel/api/accounts/export
+//	Body: {"uids":["..."]}
 //
-// 响应带 Content-Disposition: attachment，浏览器点击即落盘。文件含
-// accessToken/refreshToken 明文，因此必须挂在 withAuth 之后，并显式禁止缓存，
-// 避免凭证被浏览器/中间代理留存。
-func (p *Panel) accountExport(w http.ResponseWriter, r *http.Request) {
-	uid := r.PathValue("uid")
-	if !validUID(uid) {
-		writeErr(w, http.StatusNotFound, "account not found")
-		return
-	}
-	if p.cfg.Pool == nil {
-		writeErr(w, http.StatusNotImplemented, "account pool not available")
-		return
-	}
-	a := p.cfg.Pool.AuthByUID(uid)
-	if a == nil {
-		writeErr(w, http.StatusNotFound, "account not found")
-		return
-	}
-	raw, err := a.ExportJSON()
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "export: "+err.Error())
-		return
-	}
-	filename := fmt.Sprintf("workbuddy-%s.json", uid)
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
-	// 日志只记 UID，不落 token。
-	log.Printf("panel: export uid=%s（凭证 JSON 已下载）", uid)
-}
-
-// accountsExport 批量导出全部账号凭证为单个 JSON 数组文件（元素与单账号导出
-// 同构，可直接拆分为 auths/workbuddy-*.json）。
-//
-//	GET /panel/api/accounts/export
-//
-// 响应头 X-Exported-Count / X-Skipped-Count 告诉前端实际导出与跳过的账号数；
-// 跳过的是凭证为空等无法导出的异常账号，不阻断其余账号。
+// 返回 {"accounts":[凭证文档…]}，顺序同请求（重复 uid 只出一次）。有 uid 不在池里时整单
+// 404，不做部分导出——少导一个号而用户以为导全了，比报错更糟。内容是可以直接登录的凭证，
+// 响应带 Cache-Control: no-store。
 func (p *Panel) accountsExport(w http.ResponseWriter, r *http.Request) {
-	if p.cfg.Pool == nil {
-		writeErr(w, http.StatusNotImplemented, "account pool not available")
+	var body struct {
+		UIDs []string `json:"uids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.UIDs) == 0 {
+		writeErr(w, http.StatusBadRequest, "请求体需要非空的 uids 列表")
 		return
 	}
-	statuses := p.cfg.Pool.List() // 按 UID 排序，导出顺序稳定
-	docs := make([]map[string]any, 0, len(statuses))
-	skipped := 0
-	for _, st := range statuses {
-		a := p.cfg.Pool.AuthByUID(st.UID)
-		if a == nil {
-			skipped++
+	docs := make([]map[string]any, 0, len(body.UIDs))
+	seen := make(map[string]bool, len(body.UIDs))
+	var missing []string
+	for _, uid := range body.UIDs {
+		if seen[uid] {
 			continue
 		}
-		doc, err := a.ExportDocument()
-		if err != nil {
-			skipped++
-			log.Printf("panel: batch export skip uid=%s: %v", st.UID, err)
+		seen[uid] = true
+		a := p.cfg.Pool.AuthByUID(uid)
+		if a == nil {
+			missing = append(missing, uid)
 			continue
+		}
+		doc := a.Document()
+		if p.cfg.Proxies != nil {
+			// 带上代理的完整地址：导进别的网关时按它认出（或新建）同一个代理，号的出口 IP 不变。
+			if u := p.cfg.Proxies.ProxyURL(uid); u != "" {
+				doc["proxy_url"] = u
+			}
 		}
 		docs = append(docs, doc)
 	}
-	if len(docs) == 0 {
-		writeErr(w, http.StatusNotFound, "no accounts to export")
+	if len(missing) > 0 {
+		writeErr(w, http.StatusNotFound, "账号不在池里："+strings.Join(missing, ", "))
 		return
 	}
-	raw, err := json.MarshalIndent(docs, "", "  ")
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "export: "+err.Error())
-		return
-	}
-	raw = append(raw, '\n')
-
-	filename := fmt.Sprintf("workbuddy-accounts-%s.json", time.Now().Format("20060102-150405"))
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	log.Printf("panel: 导出凭证 %d 个账号", len(docs))
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.Header().Set("X-Exported-Count", strconv.Itoa(len(docs)))
-	w.Header().Set("X-Skipped-Count", strconv.Itoa(skipped))
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
-	log.Printf("panel: batch export %d account(s), skipped %d", len(docs), skipped)
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": docs})
 }

@@ -1,116 +1,14 @@
+// SPDX-FileCopyrightText: 2026 yreidev 与贡献者（见 NOTICE）
+// SPDX-License-Identifier: AGPL-3.0-only
+// 复制或改写本文件须保留以上声明，并按 NOTICE 的署名条款注明出处：https://github.com/yreidev/workbuddy2api-panel
+
 package upstream
 
 import (
-	"errors"
 	"testing"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
 )
-
-// TestMergeV3RoutesPriority 主路字段权威：同 id 在三路都出现时，字段取自主路
-// （桌面端 UA），后续路不得覆盖其窗口/effort/credits。
-func TestMergeV3RoutesPriority(t *testing.T) {
-	mk := func(id string, ctx, out int64, credits string, efforts []string) ModelInfo {
-		return ModelInfo{ID: id, ContextWindow: ctx, MaxTokens: out, Credits: credits, Efforts: efforts}
-	}
-	desktop := probeResult{
-		names: []string{"shared", "only-desktop"},
-		infos: []ModelInfo{
-			mk("shared", 1000000, 128000, "x1.33", []string{"low", "high"}),
-			mk("only-desktop", 500000, 64000, "x0.10", []string{"medium"}),
-		},
-	}
-	ide := probeResult{
-		names: []string{"shared", "only-ide"},
-		infos: []ModelInfo{
-			// 同 id 但字段不同：不得覆盖主路。
-			mk("shared", 176000, 24000, "x9.99", []string{"max"}),
-			mk("only-ide", 200000, 32000, "x0.20", nil),
-		},
-	}
-	cli := probeResult{
-		names: []string{"shared", "only-cli"},
-		infos: []ModelInfo{
-			mk("shared", 272000, 72000, "x8.88", []string{"xhigh"}),
-			mk("only-cli", 256000, 32000, "x0.30", nil),
-		},
-	}
-	got := mergeV3Routes([]struct {
-		label string
-		res   probeResult
-	}{
-		{"desktop-UA", desktop},
-		{"IDE-UA", ide},
-		{"CLI-UA", cli},
-	})
-	if got.err != nil {
-		t.Fatalf("unexpected err: %v", got.err)
-	}
-	wantIDs := []string{"shared", "only-desktop", "only-ide", "only-cli"}
-	if len(got.names) != len(wantIDs) {
-		t.Fatalf("names = %v, want %v", got.names, wantIDs)
-	}
-	for i, id := range wantIDs {
-		if got.names[i] != id {
-			t.Errorf("names[%d] = %q, want %q (full %v)", i, got.names[i], id, got.names)
-		}
-	}
-	// 主路字段权威：shared 的窗口必须是主路值。
-	var shared *ModelInfo
-	for i := range got.infos {
-		if got.infos[i].ID == "shared" {
-			shared = &got.infos[i]
-		}
-	}
-	if shared == nil {
-		t.Fatal("shared model missing from infos")
-	}
-	if shared.ContextWindow != 1000000 || shared.MaxTokens != 128000 {
-		t.Errorf("shared window = %d/%d, want 1000000/128000 (primary route must win)", shared.ContextWindow, shared.MaxTokens)
-	}
-	if shared.Credits != "x1.33" {
-		t.Errorf("shared credits = %q, want x1.33", shared.Credits)
-	}
-	if len(shared.Efforts) != 2 || shared.Efforts[0] != "low" {
-		t.Errorf("shared efforts = %v, want [low high]", shared.Efforts)
-	}
-}
-
-// TestMergeV3RoutesPartialFailure 单路失败不拖垮整次探测：失败的路由被跳过，
-// 成功路并集照常产出；全路失败才返回 err。
-func TestMergeV3RoutesPartialFailure(t *testing.T) {
-	mk := func(id string) ModelInfo { return ModelInfo{ID: id} }
-	ok := probeResult{names: []string{"a"}, infos: []ModelInfo{mk("a")}}
-	bad := probeResult{err: errors.New("v3/config status 500")}
-
-	got := mergeV3Routes([]struct {
-		label string
-		res   probeResult
-	}{
-		{"desktop-UA", bad},
-		{"IDE-UA", ok},
-		{"CLI-UA", bad},
-	})
-	if got.err != nil {
-		t.Fatalf("partial failure should not error, got %v", got.err)
-	}
-	if len(got.names) != 1 || got.names[0] != "a" {
-		t.Errorf("names = %v, want [a]", got.names)
-	}
-
-	// 全路失败 → err（取首路错误，供调用方降级到企业端点）。
-	all := mergeV3Routes([]struct {
-		label string
-		res   probeResult
-	}{
-		{"desktop-UA", bad},
-		{"IDE-UA", bad},
-		{"CLI-UA", bad},
-	})
-	if all.err == nil {
-		t.Fatal("all routes failed: want err, got nil")
-	}
-}
 
 // TestNonChatModelGenerationTags 生成类（图片/视频）模型不得进对话目录。
 // 回归用例：nonChatModel 早期只拦 text-to-image，桌面端目录下的
@@ -140,25 +38,28 @@ func TestNonChatModelGenerationTags(t *testing.T) {
 	}
 }
 
-// TestDesktopUAForGlobalAccount 桌面端 UA 按 realm 切平台段：global 账号必须是
-// `WorkBuddy AI`（送错平台段会触发上游 403 code=11140 风控）。探测主路用这个 UA，
-// 与 chat 路径同源——global 目录探测因此拿到客户端同款模型集。
-func TestDesktopUAForGlobalAccount(t *testing.T) {
+// TestDesktopUAForRealm 两域桌面端的 UA：内置 CLI 是 `WorkBuddy/<ver> <applicationName>/<ver> CLI/<cli>`，
+// 后台服务两段都是 applicationName；国际版 applicationName 是 workbuddy-ai（不是 productName「WorkBuddy AI」）。
+func TestDesktopUAForRealm(t *testing.T) {
 	c := New()
 	global := &auth.Auth{UID: "u1", Domain: "www.workbuddy.ai"}
 	global.BackfillRealm()
-	ua := c.defaultWorkBuddyUAFor(global)
-	if want := "WorkBuddy AI"; !contains(ua, want) {
-		t.Errorf("global desktop UA = %q, want it to contain %q", ua, want)
-	}
-	if !contains(ua, "CLI/") {
-		t.Errorf("global desktop UA = %q, want CLI segment", ua)
-	}
-	// CN 账号保持 WorkBuddy（零回归）。
 	cn := &auth.Auth{UID: "u2", Domain: "copilot.tencent.com"}
 	cn.BackfillRealm()
-	if ua := c.defaultWorkBuddyUAFor(cn); contains(ua, "WorkBuddy AI") {
-		t.Errorf("cn desktop UA = %q, must not contain 'WorkBuddy AI'", ua)
+	for _, tc := range []struct {
+		name, got, want string
+	}{
+		{"国际版 CLI", c.defaultCLIUA(global), "WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"},
+		{"国际版后台服务", c.defaultDaemonUA(global), "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"},
+		{"国内版 CLI", c.defaultCLIUA(cn), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"},
+		{"国内版后台服务", c.defaultDaemonUA(cn), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s UA = %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+	if !contains(c.defaultCLIUA(global), "CLI/") {
+		t.Error("UA 应带 CLI 段")
 	}
 }
 
